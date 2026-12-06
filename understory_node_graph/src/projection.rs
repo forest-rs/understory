@@ -14,7 +14,7 @@ const DEFAULT_COLLAPSED_HEIGHT: f64 = 32.0;
 
 /// Per-node presentation data for one projection.
 ///
-/// `NodeView` answers the spatial questions that [`GraphDoc`](crate::GraphDoc)
+/// `NodeView` answers the spatial questions that [`GraphDoc`]
 /// deliberately leaves open: where a node is, how large it is, and how it
 /// should participate in drawing and hit testing for this view. Keep semantic
 /// node data in [`NodeData`](crate::NodeData); use `meta` here for
@@ -129,7 +129,7 @@ impl<M> PortView<M> {
 
 /// Per-edge presentation data for one projection.
 ///
-/// The semantic edge always remains in [`GraphDoc`](crate::GraphDoc). `EdgeView`
+/// The semantic edge always remains in [`GraphDoc`]. `EdgeView`
 /// controls how that edge participates in one projection: whether it is hidden,
 /// where it sits in hit-test ordering, and any host-defined drawing metadata.
 #[derive(Clone, Debug)]
@@ -167,7 +167,7 @@ pub(crate) enum ProjectionChange {
 
 /// One spatial/view projection of a graph document.
 ///
-/// A projection is an overlay on top of [`GraphDoc`](crate::GraphDoc). It stores
+/// A projection is an overlay on top of [`GraphDoc`]. It stores
 /// positions, sizes, visibility choices, and view metadata for a particular
 /// editor, viewer, minimap, or layout mode. Multiple projections can point at
 /// the same document, and a projection can contain stale entries while a host is
