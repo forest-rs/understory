@@ -32,18 +32,28 @@ The current v0 shape is built around four explicit layers:
 - [`GraphSession`]: ephemeral interaction state for one projection user.
 - [`GraphComputed`]: derived geometry, visibility, and edge-preview state.
 
-[`GraphInvalidation`] provides explicit coarse invalidation channels for the
-derived phases. The current v0 implementation still recomputes whole phases,
-but it does so behind an explicit boundary instead of hiding the work.
-When callers provide targeted invalidation without also changing document or
-projection revisions, the computed layer narrows anchor and route
-recomputation to the affected neighborhood. Document and projection revision
-changes force a full geometry rebuild so unmarked source edits cannot be
-hidden by a targeted hint.
-Hosts can also provide a [`PortCompatibility`] policy to drive edge-creation
-previews and optional connection validation without pushing a type system
-into the crate itself. Policies receive a [`ConnectionContext`] so they can
-inspect endpoint metadata and existing topology.
+[`GraphInvalidation`] provides explicit invalidation channels for derived
+phases plus a non-geometric [`GraphInvalidationCause::Presentation`] channel
+for live redraws (previews, port readouts, status badges, or provenance
+overlays) that should not trigger layout or routing.
+
+[`GraphDoc`] and [`GraphProjection`] separate structural/spatial revisions
+from metadata and `z_index` revisions and record bounded revisioned change
+logs. Moving or resizing a node, toggling [`NodeView::collapsed`],
+reordering ports, or adding/removing an edge recomputes only the affected
+neighborhood in [`GraphComputed::rebuild`], falling back cleanly to a full
+rebuild when a change log overflows or the dirty set exceeds
+[`GraphComputed::targeted_rebuild_limit`].
+
+Hosts can also provide a [`PortCompatibility`] policy to drive bidirectional
+edge-creation previews (with optional [`CompatibilityDecision`] rejection
+reasons) and connection validation without pushing a type system into the
+crate itself. Policies receive a [`ConnectionContext`] so they can inspect
+endpoint metadata and existing topology.
+
+[`EdgeRouter::route`] accepts `Option<EdgeId>` so routers can distinguish
+durable document edges from ephemeral preview or host-rendered overlay edges
+routed via [`GraphComputed::route_ephemeral_edge`].
 
 The crate intentionally does **not** own rendering, widget policy, graph
 execution, or application-specific node semantics.

@@ -3,6 +3,7 @@
 
 //! Host-defined port compatibility policies.
 
+use alloc::borrow::Cow;
 use core::fmt;
 
 use crate::graph::{EdgeData, GraphDoc, PortData};
@@ -114,6 +115,57 @@ impl<'a, N, P, E> ConnectionContext<'a, N, P, E> {
     }
 }
 
+/// Outcome of evaluating whether an output port may connect to an input port.
+///
+/// Policies that only need a boolean check can implement
+/// [`PortCompatibility::can_connect`]. Policies that want to explain *why* a
+/// connection was rejected (for tooltips, status bars, or live port badges) can
+/// override [`PortCompatibility::check_connection`] to return
+/// [`CompatibilityDecision::Incompatible`] with a diagnostic reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompatibilityDecision {
+    /// Connection is allowed.
+    Compatible,
+    /// Connection is rejected, optionally with a host-supplied diagnostic reason.
+    Incompatible {
+        /// Optional explanation for why the connection was rejected.
+        reason: Option<Cow<'static, str>>,
+    },
+}
+
+impl CompatibilityDecision {
+    /// Creates an incompatible decision without a diagnostic reason.
+    #[must_use]
+    pub const fn incompatible() -> Self {
+        Self::Incompatible { reason: None }
+    }
+
+    /// Creates an incompatible decision with a diagnostic reason.
+    ///
+    /// Accepts either a zero-allocation `&'static str` or an owned `String`.
+    #[must_use]
+    pub fn incompatible_with_reason(reason: impl Into<Cow<'static, str>>) -> Self {
+        Self::Incompatible {
+            reason: Some(reason.into()),
+        }
+    }
+
+    /// Returns `true` when the connection is allowed.
+    #[must_use]
+    pub const fn is_compatible(&self) -> bool {
+        matches!(self, Self::Compatible)
+    }
+
+    /// Returns the diagnostic rejection reason, if incompatible and provided.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Compatible => None,
+            Self::Incompatible { reason } => reason.as_deref(),
+        }
+    }
+}
+
 /// Policy for deciding whether an output port may connect to an input port.
 ///
 /// The semantic graph owns durable port metadata, but the meaning of that
@@ -126,6 +178,20 @@ pub trait PortCompatibility<N, P, E> {
     /// This method is called only after the graph has confirmed that both ports
     /// exist and have output-to-input directions.
     fn can_connect(&self, cx: ConnectionContext<'_, N, P, E>) -> bool;
+
+    /// Evaluates compatibility and optionally returns a diagnostic rejection reason.
+    ///
+    /// The default implementation delegates to [`Self::can_connect`] and
+    /// produces no rejection reason. Override this method when edge-creation
+    /// previews or [`GraphDoc::check_connect_with`] should surface why a
+    /// candidate target port is rejected.
+    fn check_connection(&self, cx: ConnectionContext<'_, N, P, E>) -> CompatibilityDecision {
+        if self.can_connect(cx) {
+            CompatibilityDecision::Compatible
+        } else {
+            CompatibilityDecision::incompatible()
+        }
+    }
 }
 
 /// Compatibility policy that accepts any directionally valid connection.
@@ -152,6 +218,14 @@ impl<N, P, E> PortCompatibility<N, P, E> for RejectDuplicateConnections {
     fn can_connect(&self, cx: ConnectionContext<'_, N, P, E>) -> bool {
         cx.duplicate_edge().is_none()
     }
+
+    fn check_connection(&self, cx: ConnectionContext<'_, N, P, E>) -> CompatibilityDecision {
+        if cx.duplicate_edge().is_none() {
+            CompatibilityDecision::Compatible
+        } else {
+            CompatibilityDecision::incompatible_with_reason("connection already exists")
+        }
+    }
 }
 
 /// Compatibility policy for single-input graphs without duplicate edges.
@@ -164,5 +238,15 @@ pub struct SingleInputConnections;
 impl<N, P, E> PortCompatibility<N, P, E> for SingleInputConnections {
     fn can_connect(&self, cx: ConnectionContext<'_, N, P, E>) -> bool {
         cx.input_edges().is_empty() && cx.duplicate_edge().is_none()
+    }
+
+    fn check_connection(&self, cx: ConnectionContext<'_, N, P, E>) -> CompatibilityDecision {
+        if cx.duplicate_edge().is_some() {
+            CompatibilityDecision::incompatible_with_reason("connection already exists")
+        } else if !cx.input_edges().is_empty() {
+            CompatibilityDecision::incompatible_with_reason("input port already connected")
+        } else {
+            CompatibilityDecision::Compatible
+        }
     }
 }

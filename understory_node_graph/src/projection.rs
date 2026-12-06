@@ -10,6 +10,8 @@ use crate::graph::GraphDoc;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::revision::{ChangeDelta, ChangeLog, Revision};
 
+const DEFAULT_COLLAPSED_HEIGHT: f64 = 32.0;
+
 /// Per-node presentation data for one projection.
 ///
 /// `NodeView` answers the spatial questions that [`GraphDoc`](crate::GraphDoc)
@@ -21,7 +23,7 @@ use crate::revision::{ChangeDelta, ChangeLog, Revision};
 pub struct NodeView<M = ()> {
     /// Top-left node origin in world space.
     pub origin: Point,
-    /// Node size in world units.
+    /// Expanded node size in world units.
     pub size: Size,
     /// Draw and hit-test order hint.
     ///
@@ -30,10 +32,17 @@ pub struct NodeView<M = ()> {
     pub z_index: i32,
     /// Whether the node is collapsed in this projection.
     ///
-    /// The current computed layer still uses the node rectangle for visibility
-    /// and hit testing. Hosts can use this flag to drive their own rendering and
-    /// choose which child/detail UI to show.
+    /// When `true`, [`GraphComputed`](crate::GraphComputed) derives bounds from
+    /// [`NodeView::effective_rect`], folds input/output port anchors onto the
+    /// collapsed node's left/right vertical midpoint so connected edges attach
+    /// cleanly, and skips folded ports during port hit testing so clicking hits
+    /// the collapsed node body.
     pub collapsed: bool,
+    /// Optional explicit size in world units used while [`Self::collapsed`] is `true`.
+    ///
+    /// When `None`, collapsing preserves [`Self::size`]'s width and clamps
+    /// height to at most `32.0` world units.
+    pub collapsed_size: Option<Size>,
     /// Host-defined view metadata for this projection.
     pub meta: M,
 }
@@ -41,8 +50,9 @@ pub struct NodeView<M = ()> {
 impl<M> NodeView<M> {
     /// Creates a node view at `origin` with `size` and host metadata.
     ///
-    /// The created view has `z_index` set to `0` and is not collapsed. Adjust
-    /// fields directly when a projection needs a different ordering or state.
+    /// The created view has `z_index` set to `0`, is not collapsed, and has no
+    /// custom `collapsed_size`. Adjust fields directly when a projection needs
+    /// a different ordering or collapsed dimensions.
     #[must_use]
     pub fn new(origin: Point, size: Size, meta: M) -> Self {
         Self {
@@ -50,14 +60,37 @@ impl<M> NodeView<M> {
             size,
             z_index: 0,
             collapsed: false,
+            collapsed_size: None,
             meta,
         }
     }
 
-    /// Returns the node rectangle in world coordinates.
+    /// Returns the expanded node rectangle in world coordinates.
     #[must_use]
     pub fn rect(&self) -> Rect {
         Rect::from_origin_size(self.origin, self.size)
+    }
+
+    /// Returns the effective node size in world coordinates, honoring
+    /// [`Self::collapsed`] and [`Self::collapsed_size`].
+    #[must_use]
+    pub fn effective_size(&self) -> Size {
+        if !self.collapsed {
+            return self.size;
+        }
+        self.collapsed_size.unwrap_or_else(|| {
+            Size::new(
+                self.size.width,
+                self.size.height.min(DEFAULT_COLLAPSED_HEIGHT),
+            )
+        })
+    }
+
+    /// Returns the effective node rectangle in world coordinates, honoring
+    /// [`Self::collapsed`] and [`Self::collapsed_size`].
+    #[must_use]
+    pub fn effective_rect(&self) -> Rect {
+        Rect::from_origin_size(self.origin, self.effective_size())
     }
 }
 
@@ -234,7 +267,8 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
             Some(prev) => (
                 prev.origin != view.origin
                     || prev.size != view.size
-                    || prev.collapsed != view.collapsed,
+                    || prev.collapsed != view.collapsed
+                    || prev.collapsed_size != view.collapsed_size,
                 prev.z_index != view.z_index,
             ),
         };
@@ -263,11 +297,13 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
         let prev_origin = view.origin;
         let prev_size = view.size;
         let prev_collapsed = view.collapsed;
+        let prev_collapsed_size = view.collapsed_size;
         let prev_z = view.z_index;
         let result = update(view);
         let geometry_changed = view.origin != prev_origin
             || view.size != prev_size
-            || view.collapsed != prev_collapsed;
+            || view.collapsed != prev_collapsed
+            || view.collapsed_size != prev_collapsed_size;
         let order_changed = view.z_index != prev_z;
         self.revision.bump();
         self.style_revision.bump();
