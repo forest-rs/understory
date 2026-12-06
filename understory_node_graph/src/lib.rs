@@ -135,8 +135,8 @@ pub use element::HitTarget;
 pub use graph::{ConnectError, EdgeData, GraphDoc, NodeData, PortData, PortDirection};
 pub use ids::{EdgeId, GraphElementId, NodeId, PortId};
 pub use invalidation::{
-    GRAPH, GraphInvalidation, GraphInvalidationCause, InvalidationTarget, PROJECTION, ROUTING,
-    SESSION, VIEWPORT, VISIBILITY,
+    GRAPH, GraphInvalidation, GraphInvalidationCause, InvalidationTarget, PRESENTATION, PROJECTION,
+    ROUTING, SESSION, VIEWPORT, VISIBILITY,
 };
 pub use observe::{
     DeriveMetrics, DeriveMode, DerivePhase, GraphDeriveObserver, NoopGraphDeriveObserver,

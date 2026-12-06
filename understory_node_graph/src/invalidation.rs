@@ -19,6 +19,9 @@ pub const VIEWPORT: Channel = Channel::new(3);
 pub const ROUTING: Channel = Channel::new(4);
 /// Visibility state changed.
 pub const VISIBILITY: Channel = Channel::new(5);
+/// Non-geometric presentation or content state changed (such as live previews,
+/// value readouts, status badges, or highlight overlays).
+pub const PRESENTATION: Channel = Channel::new(6);
 
 /// Typed invalidation cause for node-graph systems.
 ///
@@ -39,6 +42,14 @@ pub enum GraphInvalidationCause {
     Routing,
     /// Visibility policy changes not otherwise represented by projection or viewport edits.
     Visibility,
+    /// Non-geometric presentation or content changes (such as live previews,
+    /// port value readouts, status indicators, or provenance overlays).
+    ///
+    /// [`GraphComputed`](crate::GraphComputed) never triggers bounds, anchor,
+    /// routing, or visibility rebuilds from `Presentation` alone and leaves
+    /// `Presentation` entries pending for the host renderer/presenter to read
+    /// and clear via [`GraphInvalidation::clear`].
+    Presentation,
 }
 
 impl GraphInvalidationCause {
@@ -52,6 +63,7 @@ impl GraphInvalidationCause {
             Self::Viewport => VIEWPORT,
             Self::Routing => ROUTING,
             Self::Visibility => VISIBILITY,
+            Self::Presentation => PRESENTATION,
         }
     }
 }
@@ -259,6 +271,52 @@ impl GraphInvalidation {
         )
     }
 
+    /// Marks whole-graph presentation/content state invalid without invalidating
+    /// layout, port anchors, edge routing, or visibility.
+    ///
+    /// Use this for non-geometric host redraws (such as theme switches or global
+    /// overlay updates). [`GraphComputed`](crate::GraphComputed) leaves this
+    /// cause untouched so the host renderer can read and clear it after repaint.
+    pub fn mark_presentation(&mut self) -> bool {
+        self.mark(
+            GraphInvalidationCause::Presentation,
+            InvalidationTarget::Graph,
+        )
+    }
+
+    /// Marks one node's non-geometric presentation/content state invalid.
+    ///
+    /// Use this when live previews, status indicators, or node content changed
+    /// without changing node bounds.
+    pub fn mark_presentation_node(&mut self, node: NodeId) -> bool {
+        self.mark(
+            GraphInvalidationCause::Presentation,
+            InvalidationTarget::Node(node),
+        )
+    }
+
+    /// Marks one port's non-geometric presentation/content state invalid.
+    ///
+    /// Use this when live port value readouts or badges changed without moving
+    /// the port anchor.
+    pub fn mark_presentation_port(&mut self, port: PortId) -> bool {
+        self.mark(
+            GraphInvalidationCause::Presentation,
+            InvalidationTarget::Port(port),
+        )
+    }
+
+    /// Marks one edge's non-geometric presentation/content state invalid.
+    ///
+    /// Use this when edge emphasis, delta overlays, or provenance highlights
+    /// changed without changing the edge route.
+    pub fn mark_presentation_edge(&mut self, edge: EdgeId) -> bool {
+        self.mark(
+            GraphInvalidationCause::Presentation,
+            InvalidationTarget::Edge(edge),
+        )
+    }
+
     /// Returns `true` if any targets are invalid in `cause`'s channel.
     #[must_use]
     pub fn has_cause(&self, cause: GraphInvalidationCause) -> bool {
@@ -315,6 +373,9 @@ mod tests {
         assert!(invalidation.mark_projection_port(port));
         assert!(invalidation.mark_routing_edge(edge));
         assert!(invalidation.mark_viewport());
+        assert!(invalidation.mark_presentation_node(node));
+        assert!(invalidation.mark_presentation_port(port));
+        assert!(invalidation.mark_presentation_edge(edge));
 
         assert_eq!(
             invalidation
@@ -340,5 +401,12 @@ mod tests {
                 .collect::<alloc::vec::Vec<_>>(),
             alloc::vec![InvalidationTarget::Viewport]
         );
+        let presentation_targets: hashbrown::HashSet<_> = invalidation
+            .iter(GraphInvalidationCause::Presentation)
+            .collect();
+        assert_eq!(presentation_targets.len(), 3);
+        assert!(presentation_targets.contains(&InvalidationTarget::Node(node)));
+        assert!(presentation_targets.contains(&InvalidationTarget::Port(port)));
+        assert!(presentation_targets.contains(&InvalidationTarget::Edge(edge)));
     }
 }

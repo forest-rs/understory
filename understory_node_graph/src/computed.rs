@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use hashbrown::{HashMap, HashSet};
-use kurbo::{Point, Rect, Vec2};
+use kurbo::{Insets, Point, Rect, Vec2};
 
 use crate::compatibility::{AllowAllPortConnections, PortCompatibility};
 use crate::element::HitTarget;
@@ -62,6 +62,8 @@ pub struct GraphComputed {
     projection_order_revision: Revision,
     session_revision: Revision,
     targeted_rebuild_limit: usize,
+    viewport_overscan: Insets,
+    overscan_dirty: bool,
 }
 
 /// Derived edge-creation preview geometry.
@@ -180,6 +182,8 @@ impl Default for GraphComputed {
             projection_order_revision: Revision::new(),
             session_revision: Revision::new(),
             targeted_rebuild_limit: DEFAULT_TARGETED_REBUILD_LIMIT,
+            viewport_overscan: Insets::ZERO,
+            overscan_dirty: false,
         }
     }
 }
@@ -192,6 +196,38 @@ impl GraphComputed {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures viewport overscan in world units for visibility culling and
+    /// returns `self`.
+    ///
+    /// Overscan expands the session's visible world rectangle on each side when
+    /// computing [`GraphComputed::visible_nodes`] and
+    /// [`GraphComputed::visible_edges`], allowing hosts to lazily materialize
+    /// thumbnails, live previews, or off-screen widgets before they scroll into
+    /// view. Negative or non-finite inset sides are clamped to `0.0`.
+    #[must_use]
+    pub fn with_viewport_overscan(mut self, overscan: Insets) -> Self {
+        self.set_viewport_overscan(overscan);
+        self
+    }
+
+    /// Returns the configured viewport overscan in world units.
+    #[must_use]
+    pub fn viewport_overscan(&self) -> Insets {
+        self.viewport_overscan
+    }
+
+    /// Sets the viewport overscan in world units used by visibility culling.
+    ///
+    /// Negative or non-finite inset sides are clamped to `0.0`. Changing the
+    /// overscan marks visibility dirty for the next [`GraphComputed::rebuild`].
+    pub fn set_viewport_overscan(&mut self, overscan: Insets) {
+        let sanitized = sanitize_overscan(overscan);
+        if self.viewport_overscan != sanitized {
+            self.viewport_overscan = sanitized;
+            self.overscan_dirty = true;
+        }
     }
 
     /// Returns the maximum combined dirty target count allowed before falling
@@ -245,18 +281,25 @@ impl GraphComputed {
         self.edge_routes.get(&edge)
     }
 
-    /// Returns the currently visible nodes in document order.
+    /// Returns the currently visible nodes in back-to-front draw order
+    /// (`z_index`, then stable [`NodeId`]).
     ///
-    /// Visibility is derived from intersection with the session viewport. It is
-    /// meant as a rendering/materialization aid, not as a selection model.
+    /// Visibility is derived from intersection with the session viewport
+    /// expanded by [`GraphComputed::viewport_overscan`]. The ordering matches
+    /// painter's order so the last node in the slice is topmost for hit
+    /// testing.
     #[must_use]
     pub fn visible_nodes(&self) -> &[NodeId] {
         &self.visible_nodes
     }
 
-    /// Returns the currently visible edges in document order.
+    /// Returns the currently visible edges in back-to-front draw order
+    /// (`z_index`, then stable [`EdgeId`]).
     ///
-    /// Edges are visible when their routed bounds intersect the session viewport.
+    /// Edges are visible when their routed bounds intersect the session
+    /// viewport expanded by [`GraphComputed::viewport_overscan`]. The ordering
+    /// matches painter's order so the last edge in the slice is topmost for
+    /// equal-distance hit testing.
     #[must_use]
     pub fn visible_edges(&self) -> &[EdgeId] {
         &self.visible_edges
@@ -336,6 +379,7 @@ impl GraphComputed {
             GraphInvalidationCause::Viewport,
             GraphInvalidationCause::Routing,
             GraphInvalidationCause::Visibility,
+            GraphInvalidationCause::Presentation,
         ] {
             for target in invalidation.iter(cause) {
                 observer.invalidated(cause, target);
@@ -347,6 +391,7 @@ impl GraphComputed {
         let order_dirty = self.projection_order_revision != projection.order_revision();
         let visibility_dirty = geometry_dirty
             || order_dirty
+            || self.overscan_dirty
             || !self.initialized
             || self.session_revision != session.revision()
             || invalidation.has_cause(GraphInvalidationCause::Session)
@@ -446,7 +491,8 @@ impl GraphComputed {
 
         if visibility_dirty {
             observer.derive_begin(DerivePhase::Visibility);
-            self.rebuild_visibility(session);
+            self.rebuild_visibility(projection, session);
+            self.overscan_dirty = false;
             observer.derive_end(
                 DerivePhase::Visibility,
                 DeriveMetrics {
@@ -755,8 +801,12 @@ impl GraphComputed {
         touched_edges
     }
 
-    fn rebuild_visibility(&mut self, session: &GraphSession) {
-        let visible_world = session.visible_world_rect();
+    fn rebuild_visibility<NV, PV, EV>(
+        &mut self,
+        projection: &GraphProjection<NV, PV, EV>,
+        session: &GraphSession,
+    ) {
+        let visible_world = expand_rect(session.visible_world_rect(), self.viewport_overscan);
 
         self.visible_nodes.clear();
         self.visible_nodes.extend(
@@ -764,7 +814,10 @@ impl GraphComputed {
                 .iter()
                 .filter_map(|(node, bounds)| intersects(*bounds, visible_world).then_some(*node)),
         );
-        self.visible_nodes.sort_by_key(|node| node.index());
+        self.visible_nodes.sort_by_key(|node| {
+            let z_index = projection.node_view(*node).map_or(0, |view| view.z_index);
+            (z_index, *node)
+        });
 
         self.visible_edges.clear();
         self.visible_edges.extend(
@@ -772,7 +825,10 @@ impl GraphComputed {
                 intersects(route.bounds, visible_world).then_some(*edge)
             }),
         );
-        self.visible_edges.sort_by_key(|edge| edge.index());
+        self.visible_edges.sort_by_key(|edge| {
+            let z_index = projection.edge_view(*edge).map_or(0, |view| view.z_index);
+            (z_index, *edge)
+        });
     }
 
     fn update_port_anchors_for_node<N, P, E, NV, PV, EV>(
@@ -1044,6 +1100,32 @@ impl GraphComputed {
         }?;
         Some((port, compatible))
     }
+}
+
+fn sanitize_overscan_side(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_overscan(overscan: Insets) -> Insets {
+    Insets::new(
+        sanitize_overscan_side(overscan.x0),
+        sanitize_overscan_side(overscan.y0),
+        sanitize_overscan_side(overscan.x1),
+        sanitize_overscan_side(overscan.y1),
+    )
+}
+
+fn expand_rect(rect: Rect, overscan: Insets) -> Rect {
+    Rect::new(
+        rect.x0 - overscan.x0,
+        rect.y0 - overscan.y0,
+        rect.x1 + overscan.x1,
+        rect.y1 + overscan.y1,
+    )
 }
 
 fn intersects(a: Rect, b: Rect) -> bool {
@@ -1945,5 +2027,184 @@ mod tests {
         assert_eq!(observer.phases[0].0, DerivePhase::NodeBounds);
         assert_eq!(observer.phases[0].1.mode, DeriveMode::Full);
         assert_eq!(observer.phases[0].1.nodes, 4);
+    }
+
+    #[test]
+    fn presentation_invalidation_skips_derive_phases_and_stays_pending_for_host() {
+        use alloc::vec::Vec;
+
+        use crate::observe::{DeriveMetrics, DerivePhase, GraphDeriveObserver};
+
+        #[derive(Default)]
+        struct Observer {
+            invalidated: Vec<(GraphInvalidationCause, InvalidationTarget)>,
+            phases: Vec<DerivePhase>,
+        }
+
+        impl GraphDeriveObserver for Observer {
+            fn invalidated(&mut self, cause: GraphInvalidationCause, target: InvalidationTarget) {
+                self.invalidated.push((cause, target));
+            }
+
+            fn derive_end(&mut self, phase: DerivePhase, _metrics: DeriveMetrics) {
+                self.phases.push(phase);
+            }
+        }
+
+        let mut doc = GraphDoc::<(), (), ()>::new();
+        let a = doc.add_node(NodeData { meta: () });
+        let b = doc.add_node(NodeData { meta: () });
+        let a_out = doc.add_port(a, PortDirection::Output, ()).unwrap();
+        let b_in = doc.add_port(b, PortDirection::Input, ()).unwrap();
+        let edge = doc.add_edge(a_out, b_in, ()).unwrap();
+
+        let mut projection = GraphProjection::<(), (), ()>::new();
+        projection.set_node_view(
+            a,
+            NodeView::new(Point::new(0.0, 0.0), Size::new(80.0, 60.0), ()),
+        );
+        projection.set_node_view(
+            b,
+            NodeView::new(Point::new(140.0, 0.0), Size::new(80.0, 60.0), ()),
+        );
+
+        let session = GraphSession::new(Rect::new(0.0, 0.0, 300.0, 200.0));
+        let mut computed = GraphComputed::new();
+        let mut invalidation = GraphInvalidation::new();
+        let router = CountingRouter::new();
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(router.calls(), 1);
+
+        invalidation.mark_presentation_node(a);
+        invalidation.mark_presentation_port(a_out);
+        invalidation.mark_presentation_edge(edge);
+
+        let mut observer = Observer::default();
+        assert!(
+            !computed.rebuild(
+                &doc,
+                &projection,
+                &session,
+                &mut invalidation,
+                &router,
+                &mut observer,
+            ),
+            "presentation-only invalidation must not run computed derive phases"
+        );
+        assert!(observer.phases.is_empty());
+        assert_eq!(router.calls(), 1);
+        let invalidated_set: hashbrown::HashSet<_> = observer.invalidated.into_iter().collect();
+        assert_eq!(invalidated_set.len(), 3);
+        assert!(invalidated_set.contains(&(
+            GraphInvalidationCause::Presentation,
+            InvalidationTarget::Node(a)
+        )));
+        assert!(invalidated_set.contains(&(
+            GraphInvalidationCause::Presentation,
+            InvalidationTarget::Port(a_out)
+        )));
+        assert!(invalidated_set.contains(&(
+            GraphInvalidationCause::Presentation,
+            InvalidationTarget::Edge(edge)
+        )));
+        assert!(
+            invalidation.has_cause(GraphInvalidationCause::Presentation),
+            "host renderer should retain Presentation cause until it clears it"
+        );
+        invalidation.clear(GraphInvalidationCause::Presentation);
+        assert!(invalidation.is_empty());
+    }
+
+    #[test]
+    fn viewport_overscan_and_draw_ordered_visibility() {
+        use kurbo::Insets;
+
+        let mut doc = GraphDoc::<(), (), ()>::new();
+        let back = doc.add_node(NodeData { meta: () });
+        let front = doc.add_node(NodeData { meta: () });
+        let offscreen = doc.add_node(NodeData { meta: () });
+
+        let back_out = doc.add_port(back, PortDirection::Output, ()).unwrap();
+        let front_in = doc.add_port(front, PortDirection::Input, ()).unwrap();
+        let e1 = doc.add_edge(back_out, front_in, ()).unwrap();
+        let e2 = doc.add_edge(back_out, front_in, ()).unwrap();
+
+        let mut projection = GraphProjection::<(), (), ()>::new();
+        let mut back_view = NodeView::new(Point::new(10.0, 10.0), Size::new(60.0, 40.0), ());
+        back_view.z_index = 5;
+        projection.set_node_view(back, back_view);
+        projection.set_node_view(
+            front,
+            NodeView::new(Point::new(20.0, 10.0), Size::new(60.0, 40.0), ()),
+        );
+        projection.set_node_view(
+            offscreen,
+            NodeView::new(Point::new(250.0, 10.0), Size::new(60.0, 40.0), ()),
+        );
+
+        let mut e1_view = EdgeView::new(());
+        e1_view.z_index = 3;
+        projection.set_edge_view(e1, e1_view);
+
+        let session = GraphSession::new(Rect::new(0.0, 0.0, 200.0, 100.0));
+        let mut computed = GraphComputed::new();
+        let mut invalidation = GraphInvalidation::new();
+        let router = CountingRouter::new();
+
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(
+            computed.visible_nodes(),
+            &[front, back],
+            "visible_nodes should be sorted back-to-front by (z_index, id)"
+        );
+        assert_eq!(
+            computed.visible_edges(),
+            &[e2, e1],
+            "visible_edges should be sorted back-to-front by (z_index, id)"
+        );
+
+        // Enabling overscan pulls offscreen into visible_nodes without rerouting edges.
+        computed.set_viewport_overscan(Insets::new(-10.0, f64::NAN, 60.0, 0.0));
+        assert_eq!(
+            computed.viewport_overscan(),
+            Insets::new(0.0, 0.0, 60.0, 0.0)
+        );
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(router.calls(), 2, "overscan change must not reroute edges");
+        assert_eq!(computed.visible_nodes(), &[front, offscreen, back]);
+
+        // Reordering z_index updates visible_nodes order without rerouting.
+        projection.update_node_view(front, |v| v.z_index = 10);
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(router.calls(), 2);
+        assert_eq!(computed.visible_nodes(), &[offscreen, back, front]);
     }
 }
