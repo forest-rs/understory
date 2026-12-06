@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use crate::arena::Arena;
 use crate::compatibility::{ConnectionContext, PortCompatibility};
-use crate::ids::{EdgeId, NodeId, PortId};
+use crate::ids::{EdgeId, GraphElementId, NodeId, PortId};
 use crate::revision::{ChangeDelta, ChangeLog, Revision};
 
 /// Semantic payload for one durable node.
@@ -222,6 +222,16 @@ impl<N, P, E> GraphDoc<N, P, E> {
     #[must_use]
     pub fn contains_edge(&self, edge: EdgeId) -> bool {
         self.edges.contains(edge)
+    }
+
+    /// Returns `true` if `element` refers to a live node, port, or edge.
+    #[must_use]
+    pub fn contains_element(&self, element: GraphElementId) -> bool {
+        match element {
+            GraphElementId::Node(id) => self.contains_node(id),
+            GraphElementId::Port(id) => self.contains_port(id),
+            GraphElementId::Edge(id) => self.contains_edge(id),
+        }
     }
 
     /// Inserts a new node and returns its stable document id.
@@ -485,6 +495,66 @@ impl<N, P, E> GraphDoc<N, P, E> {
         self.ports.get(port).map(|record| record.edges.as_slice())
     }
 
+    /// Iterates over incoming edges attached to `node`'s input ports.
+    ///
+    /// Edges are yielded in owning-port order, then per-port edge insertion
+    /// order. Yields an empty iterator when `node` is not live.
+    pub fn incoming_edges(&self, node: NodeId) -> impl Iterator<Item = EdgeId> + '_ {
+        self.node_ports(node)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|port| {
+                self.port(*port)
+                    .is_some_and(|data| data.direction == PortDirection::Input)
+            })
+            .flat_map(|port| self.port_edges(port).into_iter().flatten().copied())
+    }
+
+    /// Iterates over outgoing edges attached to `node`'s output ports.
+    ///
+    /// Edges are yielded in owning-port order, then per-port edge insertion
+    /// order. Yields an empty iterator when `node` is not live.
+    pub fn outgoing_edges(&self, node: NodeId) -> impl Iterator<Item = EdgeId> + '_ {
+        self.node_ports(node)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|port| {
+                self.port(*port)
+                    .is_some_and(|data| data.direction == PortDirection::Output)
+            })
+            .flat_map(|port| self.port_edges(port).into_iter().flatten().copied())
+    }
+
+    /// Iterates over all unique edges incident to `node` (incoming and outgoing).
+    ///
+    /// Self-loops whose output and input ports both belong to `node` are
+    /// yielded once. Yields an empty iterator when `node` is not live.
+    pub fn node_edges(&self, node: NodeId) -> impl Iterator<Item = EdgeId> + '_ {
+        self.node_ports(node)
+            .into_iter()
+            .flatten()
+            .copied()
+            .flat_map(move |port| {
+                let is_input = self
+                    .port(port)
+                    .is_some_and(|data| data.direction == PortDirection::Input);
+                self.port_edges(port)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(move |edge| {
+                        if !is_input {
+                            return true;
+                        }
+                        self.edge(*edge)
+                            .and_then(|edge_data| self.port(edge_data.output))
+                            .is_none_or(|out_port| out_port.owner != node)
+                    })
+            })
+    }
+
     /// Iterates over live nodes in arena slot order.
     ///
     /// The order is stable while the same ids remain live, but it is a storage
@@ -699,5 +769,41 @@ mod tests {
         let after_remove = doc.revision();
         assert_eq!(doc.update_edge_meta(edge, |_| ()), None);
         assert_eq!(doc.revision(), after_remove);
+    }
+
+    #[test]
+    fn node_edge_helpers_report_incoming_outgoing_and_deduplicated_self_loops() {
+        let mut doc = GraphDoc::<(), (), ()>::new();
+        let a = doc.add_node(NodeData { meta: () });
+        let b = doc.add_node(NodeData { meta: () });
+        let c = doc.add_node(NodeData { meta: () });
+
+        let a_out = doc.add_port(a, PortDirection::Output, ()).unwrap();
+        let b_in = doc.add_port(b, PortDirection::Input, ()).unwrap();
+        let b_out = doc.add_port(b, PortDirection::Output, ()).unwrap();
+        let c_in = doc.add_port(c, PortDirection::Input, ()).unwrap();
+
+        let e_ab = doc.add_edge(a_out, b_in, ()).unwrap();
+        let e_bc = doc.add_edge(b_out, c_in, ()).unwrap();
+        let e_self = doc.add_edge(b_out, b_in, ()).unwrap();
+
+        assert_eq!(
+            doc.incoming_edges(b).collect::<Vec<_>>(),
+            alloc::vec![e_ab, e_self]
+        );
+        assert_eq!(
+            doc.outgoing_edges(b).collect::<Vec<_>>(),
+            alloc::vec![e_bc, e_self]
+        );
+        assert_eq!(
+            doc.node_edges(b).collect::<Vec<_>>(),
+            alloc::vec![e_ab, e_bc, e_self],
+            "self-loops should appear once in node_edges"
+        );
+
+        let _ = doc.remove_node(b);
+        assert!(doc.incoming_edges(b).next().is_none());
+        assert!(doc.outgoing_edges(b).next().is_none());
+        assert!(doc.node_edges(b).next().is_none());
     }
 }

@@ -3,11 +3,14 @@
 
 //! Ephemeral graph interaction/session state.
 
+use alloc::vec::Vec;
+
 use kurbo::{Point, Rect};
 use understory_selection::Selection;
 use understory_view2d::Viewport2D;
 
 use crate::element::HitTarget;
+use crate::graph::GraphDoc;
 use crate::ids::{GraphElementId, NodeId, PortId};
 use crate::revision::Revision;
 
@@ -203,6 +206,65 @@ impl GraphSession {
         self.viewport.visible_world_rect()
     }
 
+    /// Reconciles selection, hover, focus, and in-flight interaction gestures
+    /// against `doc`, removing or resetting references to deleted nodes, ports,
+    /// or edges.
+    ///
+    /// - Stale items are removed from [`GraphSession::selection`] while
+    ///   preserving surviving primary/anchor roles.
+    /// - Stale [`GraphSession::hover`] and [`GraphSession::focus`] targets are
+    ///   cleared to `None`.
+    /// - An active [`InteractionState::DragNode`] whose node was removed, or an
+    ///   active [`InteractionState::CreateEdge`] whose starting port was
+    ///   removed, resets to [`InteractionState::Idle`].
+    ///
+    /// Returns `true` and bumps the session revision when any stale state was
+    /// pruned.
+    pub fn prune_stale<N, P, E>(&mut self, doc: &GraphDoc<N, P, E>) -> bool {
+        let mut changed = false;
+
+        let stale_selected: Vec<GraphElementId> = self
+            .selection
+            .iter()
+            .copied()
+            .filter(|element| !doc.contains_element(*element))
+            .collect();
+        for element in stale_selected {
+            if self.selection.remove(&element) {
+                changed = true;
+            }
+        }
+
+        if let Some(hover) = self.hover
+            && !doc.contains_element(hover.element_id())
+        {
+            self.hover = None;
+            changed = true;
+        }
+
+        if let Some(focus) = self.focus
+            && !doc.contains_element(focus)
+        {
+            self.focus = None;
+            changed = true;
+        }
+
+        let interaction_stale = match self.interaction {
+            InteractionState::Idle | InteractionState::Marquee { .. } => false,
+            InteractionState::DragNode { node, .. } => !doc.contains_node(node),
+            InteractionState::CreateEdge { from, .. } => !doc.contains_port(from),
+        };
+        if interaction_stale {
+            self.interaction = InteractionState::Idle;
+            changed = true;
+        }
+
+        if changed {
+            self.revision.bump();
+        }
+        changed
+    }
+
     /// Marks the session changed after external state changes.
     ///
     /// This is the escape hatch for host state that affects interpretation of
@@ -242,5 +304,77 @@ mod tests {
         session.update_viewport(|viewport| viewport.pan_by_view(Vec2::new(10.0, 0.0)));
 
         assert!(session.revision() > initial);
+    }
+
+    #[test]
+    fn prune_stale_reconciles_selection_hover_focus_and_gestures() {
+        use kurbo::Point;
+
+        use super::InteractionState;
+        use crate::element::HitTarget;
+        use crate::graph::{GraphDoc, NodeData, PortDirection};
+
+        let mut doc = GraphDoc::<(), (), ()>::new();
+        let keep = doc.add_node(NodeData { meta: () });
+        let doomed = doc.add_node(NodeData { meta: () });
+        let keep_out = doc.add_port(keep, PortDirection::Output, ()).unwrap();
+        let doomed_in = doc.add_port(doomed, PortDirection::Input, ()).unwrap();
+        let edge = doc.add_edge(keep_out, doomed_in, ()).unwrap();
+
+        let mut session = GraphSession::new(Rect::new(0.0, 0.0, 200.0, 200.0));
+        session.update_selection(|selection| {
+            selection.replace_with_roles(
+                [
+                    GraphElementId::Node(keep),
+                    GraphElementId::Node(doomed),
+                    GraphElementId::Edge(edge),
+                ],
+                Some(&GraphElementId::Node(keep)),
+                Some(&GraphElementId::Node(keep)),
+            );
+        });
+        session.set_hover(Some(HitTarget::Port(doomed_in)));
+        session.set_focus(Some(GraphElementId::Edge(edge)));
+        session.set_interaction(InteractionState::DragNode {
+            node: doomed,
+            pointer_origin: Point::new(10.0, 10.0),
+        });
+
+        let _ = doc.remove_node(doomed);
+        let rev_before = session.revision();
+        assert!(session.prune_stale(&doc));
+        assert!(session.revision() > rev_before);
+        assert_eq!(session.selection().items(), &[GraphElementId::Node(keep)]);
+        assert_eq!(
+            session.selection().primary(),
+            Some(&GraphElementId::Node(keep))
+        );
+        assert_eq!(
+            session.selection().anchor(),
+            Some(&GraphElementId::Node(keep))
+        );
+        assert_eq!(session.hover(), None);
+        assert_eq!(session.focus(), None);
+        assert_eq!(session.interaction(), &InteractionState::Idle);
+
+        // CreateEdge resets when its source port is deleted.
+        session.set_interaction(InteractionState::CreateEdge {
+            from: keep_out,
+            pointer: Point::new(20.0, 20.0),
+        });
+        let _ = doc.remove_port(keep_out);
+        assert!(session.prune_stale(&doc));
+        assert_eq!(session.interaction(), &InteractionState::Idle);
+
+        // Marquee gesture is unaffected and clean prune is a no-op.
+        let marquee = InteractionState::Marquee {
+            start: Point::new(0.0, 0.0),
+            current: Point::new(50.0, 50.0),
+        };
+        session.set_interaction(marquee.clone());
+        let rev_clean = session.revision();
+        assert!(!session.prune_stale(&doc));
+        assert_eq!(session.revision(), rev_clean);
+        assert_eq!(session.interaction(), &marquee);
     }
 }

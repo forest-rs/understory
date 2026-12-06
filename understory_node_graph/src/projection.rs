@@ -6,6 +6,7 @@
 use hashbrown::HashMap;
 use kurbo::{Point, Rect, Size, Vec2};
 
+use crate::graph::GraphDoc;
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::revision::{ChangeDelta, ChangeLog, Revision};
 
@@ -450,6 +451,28 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
         removed
     }
 
+    /// Removes all node, port, and edge views whose ids are no longer live in `doc`.
+    ///
+    /// Returns `true` when at least one stale view was removed. Because
+    /// [`GraphComputed`](crate::GraphComputed) already ignores entries absent
+    /// from `doc`, pruning stale views bumps [`GraphProjection::revision`] and
+    /// [`GraphProjection::style_revision`] without triggering a geometry or
+    /// draw-order rebuild.
+    pub fn prune_stale<N, P, E>(&mut self, doc: &GraphDoc<N, P, E>) -> bool {
+        let before = self.node_views.len() + self.port_views.len() + self.edge_views.len();
+        self.node_views.retain(|node, _| doc.contains_node(*node));
+        self.port_views.retain(|port, _| doc.contains_port(*port));
+        self.edge_views.retain(|edge, _| doc.contains_edge(*edge));
+        let after = self.node_views.len() + self.port_views.len() + self.edge_views.len();
+        if after != before {
+            self.revision.bump();
+            self.style_revision.bump();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns the projection data for `node`.
     #[must_use]
     pub fn node_view(&self, node: NodeId) -> Option<&NodeView<NV>> {
@@ -616,5 +639,50 @@ mod tests {
             .update_edge_view(edge, |view| view.hidden = true)
             .expect("edge view exists");
         assert!(projection.geometry_revision() > geom_after_port);
+    }
+
+    #[test]
+    fn prune_stale_removes_dead_views_without_bumping_geometry_or_order_revisions() {
+        use crate::graph::{GraphDoc, NodeData, PortDirection};
+
+        let mut doc = GraphDoc::<(), (), ()>::new();
+        let live = doc.add_node(NodeData { meta: () });
+        let dead = doc.add_node(NodeData { meta: () });
+        let live_out = doc.add_port(live, PortDirection::Output, ()).unwrap();
+        let dead_in = doc.add_port(dead, PortDirection::Input, ()).unwrap();
+        let edge = doc.add_edge(live_out, dead_in, ()).unwrap();
+
+        let mut projection = GraphProjection::<(), (), ()>::new();
+        projection.set_node_view(
+            live,
+            NodeView::new(Point::new(0.0, 0.0), Size::new(80.0, 60.0), ()),
+        );
+        projection.set_node_view(
+            dead,
+            NodeView::new(Point::new(100.0, 0.0), Size::new(80.0, 60.0), ()),
+        );
+        projection.set_port_view(live_out, PortView::new(()));
+        projection.set_port_view(dead_in, PortView::new(()));
+        projection.set_edge_view(edge, EdgeView::new(()));
+
+        let _ = doc.remove_node(dead);
+        let geom_before = projection.geometry_revision();
+        let order_before = projection.order_revision();
+        let rev_before = projection.revision();
+
+        assert!(projection.prune_stale(&doc));
+        assert!(projection.node_view(live).is_some());
+        assert!(projection.node_view(dead).is_none());
+        assert!(projection.port_view(live_out).is_some());
+        assert!(projection.port_view(dead_in).is_none());
+        assert!(projection.edge_view(edge).is_none());
+        assert!(projection.revision() > rev_before);
+        assert_eq!(projection.geometry_revision(), geom_before);
+        assert_eq!(projection.order_revision(), order_before);
+
+        assert!(
+            !projection.prune_stale(&doc),
+            "second prune with no stale entries should be a no-op"
+        );
     }
 }
