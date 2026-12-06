@@ -11,17 +11,18 @@ use kurbo::{Point, Rect, Vec2};
 
 use crate::compatibility::{AllowAllPortConnections, PortCompatibility};
 use crate::element::HitTarget;
-use crate::graph::{GraphDoc, PortDirection};
+use crate::graph::{DocChange, GraphDoc, PortDirection};
 use crate::ids::{EdgeId, NodeId, PortId};
 use crate::invalidation::{GraphInvalidation, GraphInvalidationCause, InvalidationTarget};
-use crate::observe::{DeriveMetrics, DerivePhase, GraphDeriveObserver};
-use crate::projection::GraphProjection;
-use crate::revision::Revision;
+use crate::observe::{DeriveMetrics, DeriveMode, DerivePhase, GraphDeriveObserver};
+use crate::projection::{GraphProjection, ProjectionChange};
+use crate::revision::{ChangeDelta, Revision};
 use crate::routing::{EdgeRouter, RouteContext, RoutedEdge};
 use crate::session::{GraphSession, InteractionState};
 
 const DEFAULT_PORT_HIT_RADIUS: f64 = 8.0;
 const DEFAULT_EDGE_HIT_TOLERANCE: f64 = 6.0;
+const DEFAULT_TARGETED_REBUILD_LIMIT: usize = 128;
 
 /// Derived geometry, visibility, and preview state for one graph view.
 ///
@@ -36,11 +37,13 @@ const DEFAULT_EDGE_HIT_TOLERANCE: f64 = 6.0;
 /// - edge-creation preview routes,
 /// - and hit-test surfaces.
 ///
-/// The current v0 implementation recomputes whole phases when document or
-/// projection revisions change. When hosts provide targeted invalidation
-/// without changing those source revisions, it can narrow anchor and route
-/// recomputation to the affected neighborhood. This keeps the public API calm
-/// while leaving room for finer-grained backends later.
+/// `GraphComputed` tracks structural/spatial revisions separately from metadata
+/// and `z_index` revisions. Metadata-only updates do not trigger geometry or
+/// routing rebuilds, `z_index`-only edits refresh visibility/order without
+/// recomputing geometry, and localized structural or spatial edits recompute
+/// only the affected neighborhood (falling back cleanly to a full rebuild once
+/// the dirty set exceeds [`GraphComputed::targeted_rebuild_limit`] or a source
+/// change log overflows).
 ///
 /// `GraphComputed` is a cache, not an owner. If the document, projection, or
 /// session changes, call `rebuild` before using query or hit-test results.
@@ -54,9 +57,11 @@ pub struct GraphComputed {
     preview: Option<EdgePreview>,
     revision: Revision,
     initialized: bool,
-    doc_revision: Revision,
-    projection_revision: Revision,
+    doc_topology_revision: Revision,
+    projection_geometry_revision: Revision,
+    projection_order_revision: Revision,
     session_revision: Revision,
+    targeted_rebuild_limit: usize,
 }
 
 /// Derived edge-creation preview geometry.
@@ -100,31 +105,62 @@ enum GeometryRebuild {
 
 #[derive(Clone, Debug, Default)]
 struct TargetedGeometry {
-    nodes: HashSet<NodeId>,
+    bounds_nodes: HashSet<NodeId>,
+    anchor_nodes: HashSet<NodeId>,
+    removed_ports: HashSet<PortId>,
     edges: HashSet<EdgeId>,
 }
 
 impl TargetedGeometry {
     fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.edges.is_empty()
+        self.bounds_nodes.is_empty()
+            && self.anchor_nodes.is_empty()
+            && self.removed_ports.is_empty()
+            && self.edges.is_empty()
+    }
+
+    fn total_targets(&self) -> usize {
+        self.bounds_nodes.len()
+            + self.anchor_nodes.len()
+            + self.removed_ports.len()
+            + self.edges.len()
     }
 
     fn include_node<N, P, E>(&mut self, doc: &GraphDoc<N, P, E>, node: NodeId) {
-        self.nodes.insert(node);
+        self.bounds_nodes.insert(node);
+        self.include_node_ports(doc, node);
+    }
+
+    fn include_node_ports<N, P, E>(&mut self, doc: &GraphDoc<N, P, E>, node: NodeId) {
+        self.anchor_nodes.insert(node);
         if let Some(ports) = doc.node_ports(node) {
             for port in ports.iter().copied() {
-                self.include_port(doc, port);
+                if let Some(edges) = doc.port_edges(port) {
+                    self.edges.extend(edges.iter().copied());
+                }
             }
         }
     }
 
     fn include_port<N, P, E>(&mut self, doc: &GraphDoc<N, P, E>, port: PortId) {
         if let Some(port_data) = doc.port(port) {
-            self.nodes.insert(port_data.owner);
+            self.anchor_nodes.insert(port_data.owner);
+        } else {
+            self.removed_ports.insert(port);
         }
         if let Some(edges) = doc.port_edges(port) {
             self.edges.extend(edges.iter().copied());
         }
+    }
+
+    fn include_removed_port<N, P, E>(
+        &mut self,
+        doc: &GraphDoc<N, P, E>,
+        port: PortId,
+        owner: NodeId,
+    ) {
+        self.removed_ports.insert(port);
+        self.include_node_ports(doc, owner);
     }
 }
 
@@ -139,9 +175,11 @@ impl Default for GraphComputed {
             preview: None,
             revision: Revision::new(),
             initialized: false,
-            doc_revision: Revision::new(),
-            projection_revision: Revision::new(),
+            doc_topology_revision: Revision::new(),
+            projection_geometry_revision: Revision::new(),
+            projection_order_revision: Revision::new(),
             session_revision: Revision::new(),
+            targeted_rebuild_limit: DEFAULT_TARGETED_REBUILD_LIMIT,
         }
     }
 }
@@ -154,6 +192,22 @@ impl GraphComputed {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the maximum combined dirty target count allowed before falling
+    /// back to a full geometry rebuild.
+    #[must_use]
+    pub fn targeted_rebuild_limit(&self) -> usize {
+        self.targeted_rebuild_limit
+    }
+
+    /// Sets the maximum combined dirty target count allowed before falling back
+    /// to a full geometry rebuild.
+    ///
+    /// Setting this to `0` forces full geometry rebuilds whenever any geometry
+    /// change occurs.
+    pub fn set_targeted_rebuild_limit(&mut self, limit: usize) {
+        self.targeted_rebuild_limit = limit;
     }
 
     /// Returns the current computed-state revision.
@@ -275,12 +329,6 @@ impl GraphComputed {
         C: PortCompatibility<N, P, E>,
         O: GraphDeriveObserver,
     {
-        let metrics = DeriveMetrics {
-            nodes: doc.node_count(),
-            ports: doc.port_count(),
-            edges: doc.edge_count(),
-        };
-
         for cause in [
             GraphInvalidationCause::Graph,
             GraphInvalidationCause::Projection,
@@ -296,58 +344,132 @@ impl GraphComputed {
 
         let geometry_plan = self.geometry_rebuild_plan(doc, invalidation, projection);
         let geometry_dirty = geometry_plan.is_some();
+        let order_dirty = self.projection_order_revision != projection.order_revision();
         let visibility_dirty = geometry_dirty
+            || order_dirty
             || !self.initialized
             || self.session_revision != session.revision()
             || invalidation.has_cause(GraphInvalidationCause::Session)
             || invalidation.has_cause(GraphInvalidationCause::Viewport)
             || invalidation.has_cause(GraphInvalidationCause::Visibility);
-        let preview_dirty = geometry_dirty || visibility_dirty;
+        let preview_dirty = (geometry_dirty || visibility_dirty)
+            && (self.preview.is_some()
+                || matches!(session.interaction(), InteractionState::CreateEdge { .. }));
 
         if let Some(geometry_plan) = geometry_plan {
-            observer.derive_begin(DerivePhase::NodeBounds);
             match &geometry_plan {
-                GeometryRebuild::Full => self.rebuild_node_bounds(doc, projection),
-                GeometryRebuild::Targeted(targets) => {
-                    self.rebuild_node_bounds_targeted(doc, projection, targets);
-                }
-            }
-            observer.derive_end(DerivePhase::NodeBounds, metrics);
+                GeometryRebuild::Full => {
+                    observer.derive_begin(DerivePhase::NodeBounds);
+                    let touched_nodes = self.rebuild_node_bounds(doc, projection);
+                    observer.derive_end(
+                        DerivePhase::NodeBounds,
+                        DeriveMetrics {
+                            mode: DeriveMode::Full,
+                            nodes: touched_nodes,
+                            ports: 0,
+                            edges: 0,
+                        },
+                    );
 
-            observer.derive_begin(DerivePhase::PortAnchors);
-            match &geometry_plan {
-                GeometryRebuild::Full => self.rebuild_port_anchors(doc, projection),
-                GeometryRebuild::Targeted(targets) => {
-                    self.rebuild_port_anchors_targeted(doc, projection, targets);
-                }
-            }
-            observer.derive_end(DerivePhase::PortAnchors, metrics);
+                    observer.derive_begin(DerivePhase::PortAnchors);
+                    let (touched_nodes, touched_ports) = self.rebuild_port_anchors(doc, projection);
+                    observer.derive_end(
+                        DerivePhase::PortAnchors,
+                        DeriveMetrics {
+                            mode: DeriveMode::Full,
+                            nodes: touched_nodes,
+                            ports: touched_ports,
+                            edges: 0,
+                        },
+                    );
 
-            observer.derive_begin(DerivePhase::EdgeRouting);
-            match &geometry_plan {
-                GeometryRebuild::Full => self.rebuild_edge_routes(doc, projection, router),
+                    observer.derive_begin(DerivePhase::EdgeRouting);
+                    let touched_edges = self.rebuild_edge_routes(doc, projection, router);
+                    observer.derive_end(
+                        DerivePhase::EdgeRouting,
+                        DeriveMetrics {
+                            mode: DeriveMode::Full,
+                            nodes: 0,
+                            ports: 0,
+                            edges: touched_edges,
+                        },
+                    );
+                }
                 GeometryRebuild::Targeted(targets) => {
-                    self.rebuild_edge_routes_targeted(doc, projection, router, targets);
+                    if !targets.bounds_nodes.is_empty() {
+                        observer.derive_begin(DerivePhase::NodeBounds);
+                        let touched_nodes =
+                            self.rebuild_node_bounds_targeted(doc, projection, targets);
+                        observer.derive_end(
+                            DerivePhase::NodeBounds,
+                            DeriveMetrics {
+                                mode: DeriveMode::Targeted,
+                                nodes: touched_nodes,
+                                ports: 0,
+                                edges: 0,
+                            },
+                        );
+                    }
+
+                    if !targets.anchor_nodes.is_empty() || !targets.removed_ports.is_empty() {
+                        observer.derive_begin(DerivePhase::PortAnchors);
+                        let (touched_nodes, touched_ports) =
+                            self.rebuild_port_anchors_targeted(doc, projection, targets);
+                        observer.derive_end(
+                            DerivePhase::PortAnchors,
+                            DeriveMetrics {
+                                mode: DeriveMode::Targeted,
+                                nodes: touched_nodes,
+                                ports: touched_ports,
+                                edges: 0,
+                            },
+                        );
+                    }
+
+                    if !targets.edges.is_empty() {
+                        observer.derive_begin(DerivePhase::EdgeRouting);
+                        let touched_edges =
+                            self.rebuild_edge_routes_targeted(doc, projection, router, targets);
+                        observer.derive_end(
+                            DerivePhase::EdgeRouting,
+                            DeriveMetrics {
+                                mode: DeriveMode::Targeted,
+                                nodes: 0,
+                                ports: 0,
+                                edges: touched_edges,
+                            },
+                        );
+                    }
                 }
             }
-            observer.derive_end(DerivePhase::EdgeRouting, metrics);
         }
 
         if visibility_dirty {
             observer.derive_begin(DerivePhase::Visibility);
             self.rebuild_visibility(session);
-            observer.derive_end(DerivePhase::Visibility, metrics);
+            observer.derive_end(
+                DerivePhase::Visibility,
+                DeriveMetrics {
+                    mode: DeriveMode::Full,
+                    nodes: self.node_bounds.len(),
+                    ports: 0,
+                    edges: self.edge_routes.len(),
+                },
+            );
         }
 
         if preview_dirty {
-            self.rebuild_preview(doc, session, router, compatibility);
+            observer.derive_begin(DerivePhase::Preview);
+            let preview_metrics = self.rebuild_preview(doc, session, router, compatibility);
+            observer.derive_end(DerivePhase::Preview, preview_metrics);
         }
 
         let rebuilt = geometry_dirty || visibility_dirty || preview_dirty;
         if rebuilt {
             self.initialized = true;
-            self.doc_revision = doc.revision();
-            self.projection_revision = projection.revision();
+            self.doc_topology_revision = doc.topology_revision();
+            self.projection_geometry_revision = projection.geometry_revision();
+            self.projection_order_revision = projection.order_revision();
             self.session_revision = session.revision();
             self.revision.bump();
         }
@@ -371,36 +493,76 @@ impl GraphComputed {
         invalidation: &GraphInvalidation,
         projection: &GraphProjection<NV, PV, EV>,
     ) -> Option<GeometryRebuild> {
-        let doc_changed = self.doc_revision != doc.revision();
-        let projection_changed = self.projection_revision != projection.revision();
-        let has_geometry_cause = invalidation.has_cause(GraphInvalidationCause::Graph)
-            || invalidation.has_cause(GraphInvalidationCause::Projection)
-            || invalidation.has_cause(GraphInvalidationCause::Routing);
-
         if !self.initialized {
             return Some(GeometryRebuild::Full);
         }
 
-        if !doc_changed && !projection_changed && !has_geometry_cause {
+        let mut targets = TargetedGeometry::default();
+        let mut any_change = false;
+
+        match doc.topology_changes_since(self.doc_topology_revision) {
+            ChangeDelta::Unchanged => {}
+            ChangeDelta::Overflow => return Some(GeometryRebuild::Full),
+            ChangeDelta::Changes(changes) => {
+                any_change = true;
+                for (_, change) in changes {
+                    match *change {
+                        DocChange::Node(node) => targets.include_node(doc, node),
+                        DocChange::NodePorts(node) => targets.include_node_ports(doc, node),
+                        DocChange::PortRemoved { port, owner } => {
+                            targets.include_removed_port(doc, port, owner);
+                        }
+                        DocChange::Edge(edge) => {
+                            targets.edges.insert(edge);
+                        }
+                    }
+                }
+            }
+        }
+
+        match projection.geometry_changes_since(self.projection_geometry_revision) {
+            ChangeDelta::Unchanged => {}
+            ChangeDelta::Overflow => return Some(GeometryRebuild::Full),
+            ChangeDelta::Changes(changes) => {
+                any_change = true;
+                for (_, change) in changes {
+                    match *change {
+                        ProjectionChange::Node(node) => targets.include_node(doc, node),
+                        ProjectionChange::Port(port) => targets.include_port(doc, port),
+                        ProjectionChange::Edge(edge) => {
+                            targets.edges.insert(edge);
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_geometry_cause = invalidation.has_cause(GraphInvalidationCause::Graph)
+            || invalidation.has_cause(GraphInvalidationCause::Projection)
+            || invalidation.has_cause(GraphInvalidationCause::Routing);
+        if has_geometry_cause {
+            any_change = true;
+            if !Self::collect_targeted_geometry(doc, invalidation, &mut targets) {
+                return Some(GeometryRebuild::Full);
+            }
+        }
+
+        if !any_change {
             return None;
         }
 
-        if doc_changed || projection_changed {
-            return Some(GeometryRebuild::Full);
-        }
-
-        match self.collect_targeted_geometry(doc, invalidation) {
-            Some(targets) if !targets.is_empty() => Some(GeometryRebuild::Targeted(targets)),
-            _ => Some(GeometryRebuild::Full),
+        if targets.is_empty() || targets.total_targets() > self.targeted_rebuild_limit {
+            Some(GeometryRebuild::Full)
+        } else {
+            Some(GeometryRebuild::Targeted(targets))
         }
     }
 
     fn collect_targeted_geometry<N, P, E>(
-        &self,
         doc: &GraphDoc<N, P, E>,
         invalidation: &GraphInvalidation,
-    ) -> Option<TargetedGeometry> {
-        let mut targets = TargetedGeometry::default();
+        targets: &mut TargetedGeometry,
+    ) -> bool {
         for cause in [
             GraphInvalidationCause::Graph,
             GraphInvalidationCause::Projection,
@@ -411,7 +573,7 @@ impl GraphComputed {
                     InvalidationTarget::Graph
                     | InvalidationTarget::Projection
                     | InvalidationTarget::Session
-                    | InvalidationTarget::Viewport => return None,
+                    | InvalidationTarget::Viewport => return false,
                     InvalidationTarget::Node(node) => {
                         targets.include_node(doc, node);
                     }
@@ -424,7 +586,7 @@ impl GraphComputed {
                 }
             }
         }
-        Some(targets)
+        true
     }
 
     /// Returns the topmost hit target at `world_point`, if any.
@@ -468,13 +630,16 @@ impl GraphComputed {
         &mut self,
         doc: &GraphDoc<N, P, E>,
         projection: &GraphProjection<NV, PV, EV>,
-    ) {
+    ) -> usize {
         self.node_bounds.clear();
+        let mut touched_nodes = 0_usize;
         for (node, _) in doc.iter_nodes() {
+            touched_nodes += 1;
             if let Some(view) = projection.node_view(node) {
                 self.node_bounds.insert(node, view.rect());
             }
         }
+        touched_nodes
     }
 
     fn rebuild_node_bounds_targeted<N, P, E, NV, PV, EV>(
@@ -482,8 +647,10 @@ impl GraphComputed {
         doc: &GraphDoc<N, P, E>,
         projection: &GraphProjection<NV, PV, EV>,
         targets: &TargetedGeometry,
-    ) {
-        for node in targets.nodes.iter().copied() {
+    ) -> usize {
+        let mut touched_nodes = 0_usize;
+        for node in targets.bounds_nodes.iter().copied() {
+            touched_nodes += 1;
             if !doc.contains_node(node) {
                 self.node_bounds.remove(&node);
                 continue;
@@ -497,59 +664,23 @@ impl GraphComputed {
                 }
             }
         }
-        self.prune_stale_node_bounds(doc, projection);
+        touched_nodes
     }
 
     fn rebuild_port_anchors<N, P, E, NV, PV, EV>(
         &mut self,
         doc: &GraphDoc<N, P, E>,
         projection: &GraphProjection<NV, PV, EV>,
-    ) {
+    ) -> (usize, usize) {
         self.port_anchors.clear();
+        let mut touched_nodes = 0_usize;
+        let mut touched_ports = 0_usize;
 
         for (node, _) in doc.iter_nodes() {
-            let Some(node_view) = projection.node_view(node) else {
-                continue;
-            };
-
-            let ports = doc.node_ports(node).unwrap_or(&[]);
-            let input_count = ports
-                .iter()
-                .filter(|port| matches!(doc.port(**port), Some(data) if data.direction == PortDirection::Input))
-                .count();
-            let output_count = ports
-                .iter()
-                .filter(|port| matches!(doc.port(**port), Some(data) if data.direction == PortDirection::Output))
-                .count();
-
-            let mut input_index = 0_usize;
-            let mut output_index = 0_usize;
-
-            for port in ports.iter().copied() {
-                let Some(port_data) = doc.port(port) else {
-                    continue;
-                };
-                let port_view = projection.port_view(port);
-                let offset = port_view.map_or(Vec2::ZERO, |view| view.anchor_offset);
-
-                let (count, index, x) = match port_data.direction {
-                    PortDirection::Input => {
-                        input_index += 1;
-                        (input_count, input_index, node_view.origin.x)
-                    }
-                    PortDirection::Output => {
-                        output_index += 1;
-                        (
-                            output_count,
-                            output_index,
-                            node_view.origin.x + node_view.size.width,
-                        )
-                    }
-                };
-                let y = distributed_edge(node_view.origin.y, node_view.size.height, index, count);
-                self.port_anchors.insert(port, Point::new(x, y) + offset);
-            }
+            touched_nodes += 1;
+            touched_ports += self.update_port_anchors_for_node(doc, projection, node);
         }
+        (touched_nodes, touched_ports)
     }
 
     fn rebuild_port_anchors_targeted<N, P, E, NV, PV, EV>(
@@ -557,11 +688,19 @@ impl GraphComputed {
         doc: &GraphDoc<N, P, E>,
         projection: &GraphProjection<NV, PV, EV>,
         targets: &TargetedGeometry,
-    ) {
-        for node in targets.nodes.iter().copied() {
-            self.update_port_anchors_for_node(doc, projection, node);
+    ) -> (usize, usize) {
+        let mut touched_ports = 0_usize;
+        for port in &targets.removed_ports {
+            if self.port_anchors.remove(port).is_some() {
+                touched_ports += 1;
+            }
         }
-        self.prune_stale_port_anchors(doc, projection);
+        let mut touched_nodes = 0_usize;
+        for node in targets.anchor_nodes.iter().copied() {
+            touched_nodes += 1;
+            touched_ports += self.update_port_anchors_for_node(doc, projection, node);
+        }
+        (touched_nodes, touched_ports)
     }
 
     fn rebuild_edge_routes<N, P, E, NV, PV, EV, R>(
@@ -569,11 +708,14 @@ impl GraphComputed {
         doc: &GraphDoc<N, P, E>,
         projection: &GraphProjection<NV, PV, EV>,
         router: &R,
-    ) where
+    ) -> usize
+    where
         R: EdgeRouter,
     {
         self.edge_routes.clear();
+        let mut touched_edges = 0_usize;
         for (edge, edge_data) in doc.iter_edges() {
+            touched_edges += 1;
             if matches!(projection.edge_view(edge), Some(view) if view.hidden) {
                 continue;
             }
@@ -592,6 +734,7 @@ impl GraphComputed {
             );
             self.edge_routes.insert(edge, route);
         }
+        touched_edges
     }
 
     fn rebuild_edge_routes_targeted<N, P, E, NV, PV, EV, R>(
@@ -600,13 +743,16 @@ impl GraphComputed {
         projection: &GraphProjection<NV, PV, EV>,
         router: &R,
         targets: &TargetedGeometry,
-    ) where
+    ) -> usize
+    where
         R: EdgeRouter,
     {
+        let mut touched_edges = 0_usize;
         for edge in targets.edges.iter().copied() {
+            touched_edges += 1;
             self.update_edge_route(doc, projection, router, edge);
         }
-        self.prune_stale_edge_routes(doc, projection);
+        touched_edges
     }
 
     fn rebuild_visibility(&mut self, session: &GraphSession) {
@@ -634,19 +780,20 @@ impl GraphComputed {
         doc: &GraphDoc<N, P, E>,
         projection: &GraphProjection<NV, PV, EV>,
         node: NodeId,
-    ) {
+    ) -> usize {
+        let Some(ports) = doc.node_ports(node) else {
+            return 0;
+        };
         let Some(node_view) = projection.node_view(node) else {
-            if let Some(ports) = doc.node_ports(node) {
-                for port in ports {
-                    self.port_anchors.remove(port);
+            let mut removed = 0_usize;
+            for port in ports {
+                if self.port_anchors.remove(port).is_some() {
+                    removed += 1;
                 }
             }
-            return;
+            return removed;
         };
 
-        let Some(ports) = doc.node_ports(node) else {
-            return;
-        };
         let input_count = ports
             .iter()
             .filter(|port| matches!(doc.port(**port), Some(data) if data.direction == PortDirection::Input))
@@ -657,10 +804,13 @@ impl GraphComputed {
             .count();
         let mut input_index = 0_usize;
         let mut output_index = 0_usize;
+        let mut touched_ports = 0_usize;
 
         for port in ports.iter().copied() {
             let Some(port_data) = doc.port(port) else {
-                self.port_anchors.remove(&port);
+                if self.port_anchors.remove(&port).is_some() {
+                    touched_ports += 1;
+                }
                 continue;
             };
             let port_view = projection.port_view(port);
@@ -681,7 +831,9 @@ impl GraphComputed {
             };
             let y = distributed_edge(node_view.origin.y, node_view.size.height, index, count);
             self.port_anchors.insert(port, Point::new(x, y) + offset);
+            touched_ports += 1;
         }
+        touched_ports
     }
 
     fn update_edge_route<N, P, E, NV, PV, EV, R>(
@@ -717,43 +869,6 @@ impl GraphComputed {
             },
         );
         self.edge_routes.insert(edge, route);
-    }
-
-    fn prune_stale_node_bounds<N, P, E, NV, PV, EV>(
-        &mut self,
-        doc: &GraphDoc<N, P, E>,
-        projection: &GraphProjection<NV, PV, EV>,
-    ) {
-        self.node_bounds
-            .retain(|node, _| doc.contains_node(*node) && projection.node_view(*node).is_some());
-    }
-
-    fn prune_stale_port_anchors<N, P, E, NV, PV, EV>(
-        &mut self,
-        doc: &GraphDoc<N, P, E>,
-        projection: &GraphProjection<NV, PV, EV>,
-    ) {
-        self.port_anchors.retain(|port, _| {
-            let Some(port_data) = doc.port(*port) else {
-                return false;
-            };
-            projection.node_view(port_data.owner).is_some()
-        });
-    }
-
-    fn prune_stale_edge_routes<N, P, E, NV, PV, EV>(
-        &mut self,
-        doc: &GraphDoc<N, P, E>,
-        projection: &GraphProjection<NV, PV, EV>,
-    ) {
-        self.edge_routes.retain(|edge, _| {
-            let Some(edge_data) = doc.edge(*edge) else {
-                return false;
-            };
-            !matches!(projection.edge_view(*edge), Some(view) if view.hidden)
-                && self.port_anchors.contains_key(&edge_data.output)
-                && self.port_anchors.contains_key(&edge_data.input)
-        });
     }
 
     fn hit_test_port<N, P, E, NV, PV, EV>(
@@ -847,18 +962,29 @@ impl GraphComputed {
         session: &GraphSession,
         router: &R,
         compatibility: &C,
-    ) where
+    ) -> DeriveMetrics
+    where
         R: EdgeRouter,
         C: PortCompatibility<N, P, E>,
     {
         let &InteractionState::CreateEdge { from, pointer } = session.interaction() else {
             self.preview = None;
-            return;
+            return DeriveMetrics {
+                mode: DeriveMode::Targeted,
+                nodes: 0,
+                ports: 0,
+                edges: 0,
+            };
         };
 
         let Some(output_anchor) = self.port_anchors.get(&from).copied() else {
             self.preview = None;
-            return;
+            return DeriveMetrics {
+                mode: DeriveMode::Targeted,
+                nodes: 0,
+                ports: 0,
+                edges: 0,
+            };
         };
 
         let pointer_world = session.viewport().view_to_world_point(pointer);
@@ -869,16 +995,16 @@ impl GraphComputed {
             _ => None,
         };
 
-        let (target, input_anchor) = match snapped_target {
+        let (target, input_anchor, touched_ports) = match snapped_target {
             Some((port, compatible)) => {
                 let anchor = self
                     .port_anchors
                     .get(&port)
                     .copied()
                     .unwrap_or(pointer_world);
-                (EdgePreviewTarget::Port { port, compatible }, anchor)
+                (EdgePreviewTarget::Port { port, compatible }, anchor, 2)
             }
-            None => (EdgePreviewTarget::Pointer(pointer_world), pointer_world),
+            None => (EdgePreviewTarget::Pointer(pointer_world), pointer_world, 1),
         };
 
         let route = router.route(
@@ -893,6 +1019,12 @@ impl GraphComputed {
             target,
             route,
         });
+        DeriveMetrics {
+            mode: DeriveMode::Targeted,
+            nodes: 0,
+            ports: touched_ports,
+            edges: 1,
+        }
     }
 
     fn preview_target<N, P, E, C>(
@@ -1100,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn source_revision_changes_force_full_geometry_rebuild() {
+    fn unmarked_projection_changes_are_tracked_incrementally() {
         let mut doc = GraphDoc::<(), (), ()>::new();
         let a = doc.add_node(NodeData { meta: () });
         let b = doc.add_node(NodeData { meta: () });
@@ -1184,8 +1316,8 @@ mod tests {
         ));
         assert_eq!(
             router.calls(),
-            6,
-            "projection revision changes must rebuild all routes even with a targeted hint"
+            5,
+            "only edges incident to moved nodes a and b should reroute, leaving de untouched"
         );
         assert_eq!(
             computed.node_bounds(a),
@@ -1485,5 +1617,333 @@ mod tests {
             computed.hit_test_world(&doc, &projection, Point::new(240.0, 115.0)),
             Some(HitTarget::Port(newer_port))
         );
+    }
+
+    #[test]
+    fn targeted_rebuilds_report_exact_metrics_and_skip_metadata_or_z_geometry() {
+        use alloc::vec::Vec;
+
+        use crate::observe::{DeriveMetrics, DeriveMode, DerivePhase, GraphDeriveObserver};
+
+        #[derive(Default)]
+        struct RecordingObserver {
+            phases: Vec<(DerivePhase, DeriveMetrics)>,
+        }
+
+        impl GraphDeriveObserver for RecordingObserver {
+            fn derive_end(&mut self, phase: DerivePhase, metrics: DeriveMetrics) {
+                self.phases.push((phase, metrics));
+            }
+        }
+
+        let mut doc = GraphDoc::<&'static str, &'static str, &'static str>::new();
+        let a = doc.add_node(NodeData { meta: "a" });
+        let b = doc.add_node(NodeData { meta: "b" });
+        let c = doc.add_node(NodeData { meta: "c" });
+        let d = doc.add_node(NodeData { meta: "d" });
+
+        let a_out = doc.add_port(a, PortDirection::Output, "out").unwrap();
+        let b_in = doc.add_port(b, PortDirection::Input, "in").unwrap();
+        let c_out = doc.add_port(c, PortDirection::Output, "out").unwrap();
+        let d_in = doc.add_port(d, PortDirection::Input, "in").unwrap();
+        let ab = doc.add_edge(a_out, b_in, "ab").unwrap();
+
+        let mut projection = GraphProjection::<&'static str, &'static str, &'static str>::new();
+        for (node, origin) in [
+            (a, Point::new(0.0, 0.0)),
+            (b, Point::new(140.0, 0.0)),
+            (c, Point::new(0.0, 120.0)),
+            (d, Point::new(140.0, 120.0)),
+        ] {
+            projection.set_node_view(node, NodeView::new(origin, Size::new(80.0, 60.0), "card"));
+        }
+        projection.set_edge_view(ab, EdgeView::new("normal"));
+
+        let mut session = GraphSession::new(Rect::new(0.0, 0.0, 400.0, 300.0));
+        let mut computed = GraphComputed::new();
+        let mut secondary_computed = GraphComputed::new();
+        let mut invalidation = GraphInvalidation::new();
+        let router = CountingRouter::new();
+        let mut observer = RecordingObserver::default();
+
+        // Initial rebuild is Full.
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut observer,
+        ));
+        assert!(secondary_computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut GraphInvalidation::new(),
+            &StraightEdgeRouter,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(router.calls(), 1);
+        assert_eq!(
+            observer.phases,
+            vec![
+                (
+                    DerivePhase::NodeBounds,
+                    DeriveMetrics {
+                        mode: DeriveMode::Full,
+                        nodes: 4,
+                        ports: 0,
+                        edges: 0,
+                    }
+                ),
+                (
+                    DerivePhase::PortAnchors,
+                    DeriveMetrics {
+                        mode: DeriveMode::Full,
+                        nodes: 4,
+                        ports: 4,
+                        edges: 0,
+                    }
+                ),
+                (
+                    DerivePhase::EdgeRouting,
+                    DeriveMetrics {
+                        mode: DeriveMode::Full,
+                        nodes: 0,
+                        ports: 0,
+                        edges: 1,
+                    }
+                ),
+                (
+                    DerivePhase::Visibility,
+                    DeriveMetrics {
+                        mode: DeriveMode::Full,
+                        nodes: 4,
+                        ports: 0,
+                        edges: 1,
+                    }
+                ),
+            ]
+        );
+
+        // Metadata-only doc and projection edits perform zero rebuild work.
+        observer.phases.clear();
+        doc.update_node_meta(a, |m| *m = "a-updated");
+        doc.update_port_meta(a_out, |m| *m = "out-updated");
+        doc.update_edge_meta(ab, |m| *m = "ab-updated");
+        projection.update_node_view(a, |v| v.meta = "card-live");
+        projection.update_edge_view(ab, |v| v.meta = "active");
+        assert!(
+            !computed.rebuild(
+                &doc,
+                &projection,
+                &session,
+                &mut invalidation,
+                &router,
+                &mut observer,
+            ),
+            "metadata-only edits should not trigger any derived rebuild"
+        );
+        assert!(observer.phases.is_empty());
+        assert_eq!(router.calls(), 1);
+
+        // z_index-only edit runs Visibility without any geometry/routing phases.
+        observer.phases.clear();
+        projection.update_node_view(a, |v| v.z_index = 10);
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut observer,
+        ));
+        assert_eq!(
+            observer.phases,
+            vec![(
+                DerivePhase::Visibility,
+                DeriveMetrics {
+                    mode: DeriveMode::Full,
+                    nodes: 4,
+                    ports: 0,
+                    edges: 1,
+                }
+            )]
+        );
+        assert_eq!(router.calls(), 1);
+
+        // Adding 1 edge skips NodeBounds and PortAnchors and routes only that edge.
+        observer.phases.clear();
+        let cd = doc.add_edge(c_out, d_in, "cd").unwrap();
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut observer,
+        ));
+        assert_eq!(router.calls(), 2);
+        assert_eq!(
+            observer.phases,
+            vec![
+                (
+                    DerivePhase::EdgeRouting,
+                    DeriveMetrics {
+                        mode: DeriveMode::Targeted,
+                        nodes: 0,
+                        ports: 0,
+                        edges: 1,
+                    }
+                ),
+                (
+                    DerivePhase::Visibility,
+                    DeriveMetrics {
+                        mode: DeriveMode::Full,
+                        nodes: 4,
+                        ports: 0,
+                        edges: 2,
+                    }
+                ),
+            ]
+        );
+        assert!(computed.edge_route(cd).is_some());
+
+        // Resizing 1 node updates only that node, its 1 port, and its 1 incident edge.
+        observer.phases.clear();
+        projection.update_node_view(a, |v| v.size = Size::new(120.0, 90.0));
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut observer,
+        ));
+        assert_eq!(router.calls(), 3);
+        assert_eq!(
+            observer.phases,
+            vec![
+                (
+                    DerivePhase::NodeBounds,
+                    DeriveMetrics {
+                        mode: DeriveMode::Targeted,
+                        nodes: 1,
+                        ports: 0,
+                        edges: 0,
+                    }
+                ),
+                (
+                    DerivePhase::PortAnchors,
+                    DeriveMetrics {
+                        mode: DeriveMode::Targeted,
+                        nodes: 1,
+                        ports: 1,
+                        edges: 0,
+                    }
+                ),
+                (
+                    DerivePhase::EdgeRouting,
+                    DeriveMetrics {
+                        mode: DeriveMode::Targeted,
+                        nodes: 0,
+                        ports: 0,
+                        edges: 1,
+                    }
+                ),
+                (
+                    DerivePhase::Visibility,
+                    DeriveMetrics {
+                        mode: DeriveMode::Full,
+                        nodes: 4,
+                        ports: 0,
+                        edges: 2,
+                    }
+                ),
+            ]
+        );
+
+        // A second independent GraphComputed catches up incrementally from the same doc/projection.
+        let mut secondary_observer = RecordingObserver::default();
+        assert!(secondary_computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut GraphInvalidation::new(),
+            &StraightEdgeRouter,
+            &mut secondary_observer,
+        ));
+        assert_eq!(
+            secondary_computed.node_bounds(a),
+            Some(Rect::from_origin_size((0.0, 0.0), (120.0, 90.0)))
+        );
+        assert!(secondary_computed.edge_route(cd).is_some());
+        assert_eq!(secondary_observer.phases[0].1.mode, DeriveMode::Targeted);
+
+        // Preview phase fires when CreateEdge starts and when it ends.
+        observer.phases.clear();
+        session.set_interaction(crate::session::InteractionState::CreateEdge {
+            from: a_out,
+            pointer: Point::new(160.0, 40.0),
+        });
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut observer,
+        ));
+        assert_eq!(
+            observer.phases.last().copied(),
+            Some((
+                DerivePhase::Preview,
+                DeriveMetrics {
+                    mode: DeriveMode::Targeted,
+                    nodes: 0,
+                    ports: 1,
+                    edges: 1,
+                }
+            ))
+        );
+
+        observer.phases.clear();
+        session.set_interaction(crate::session::InteractionState::Idle);
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut observer,
+        ));
+        assert_eq!(
+            observer.phases.last().copied(),
+            Some((
+                DerivePhase::Preview,
+                DeriveMetrics {
+                    mode: DeriveMode::Targeted,
+                    nodes: 0,
+                    ports: 0,
+                    edges: 0,
+                }
+            ))
+        );
+
+        // Fallback to Full mode when dirty count exceeds targeted_rebuild_limit.
+        observer.phases.clear();
+        computed.set_targeted_rebuild_limit(1);
+        projection.translate_node(a, Vec2::new(5.0, 0.0));
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &mut observer,
+        ));
+        assert_eq!(observer.phases[0].0, DerivePhase::NodeBounds);
+        assert_eq!(observer.phases[0].1.mode, DeriveMode::Full);
+        assert_eq!(observer.phases[0].1.nodes, 4);
     }
 }

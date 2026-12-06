@@ -138,7 +138,9 @@ pub use invalidation::{
     GRAPH, GraphInvalidation, GraphInvalidationCause, InvalidationTarget, PROJECTION, ROUTING,
     SESSION, VIEWPORT, VISIBILITY,
 };
-pub use observe::{DeriveMetrics, DerivePhase, GraphDeriveObserver, NoopGraphDeriveObserver};
+pub use observe::{
+    DeriveMetrics, DeriveMode, DerivePhase, GraphDeriveObserver, NoopGraphDeriveObserver,
+};
 pub use projection::{EdgeView, GraphProjection, NodeView, PortView};
 pub use revision::Revision;
 pub use routing::{EdgeRouter, OrthogonalEdgeRouter, RouteContext, RoutedEdge, StraightEdgeRouter};

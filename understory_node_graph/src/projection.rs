@@ -7,7 +7,7 @@ use hashbrown::HashMap;
 use kurbo::{Point, Rect, Size, Vec2};
 
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::revision::Revision;
+use crate::revision::{ChangeDelta, ChangeLog, Revision};
 
 /// Per-node presentation data for one projection.
 ///
@@ -124,6 +124,13 @@ impl<M> EdgeView<M> {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectionChange {
+    Node(NodeId),
+    Port(PortId),
+    Edge(EdgeId),
+}
+
 /// One spatial/view projection of a graph document.
 ///
 /// A projection is an overlay on top of [`GraphDoc`](crate::GraphDoc). It stores
@@ -138,6 +145,9 @@ pub struct GraphProjection<NV = (), PV = (), EV = ()> {
     port_views: HashMap<PortId, PortView<PV>>,
     edge_views: HashMap<EdgeId, EdgeView<EV>>,
     revision: Revision,
+    geometry_changes: ChangeLog<ProjectionChange>,
+    order_revision: Revision,
+    style_revision: Revision,
 }
 
 impl<NV, PV, EV> Default for GraphProjection<NV, PV, EV> {
@@ -147,6 +157,9 @@ impl<NV, PV, EV> Default for GraphProjection<NV, PV, EV> {
             port_views: HashMap::new(),
             edge_views: HashMap::new(),
             revision: Revision::new(),
+            geometry_changes: ChangeLog::default(),
+            order_revision: Revision::new(),
+            style_revision: Revision::new(),
         }
     }
 }
@@ -161,14 +174,53 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
         Self::default()
     }
 
-    /// Returns the current projection revision.
+    /// Returns the current overall projection revision.
     ///
-    /// The revision changes after successful view insertions/removals and is
-    /// used by [`GraphComputed`](crate::GraphComputed) to decide whether
-    /// derived geometry may be stale.
+    /// The revision changes after any successful view insertion, mutation, or
+    /// removal. Use [`GraphProjection::geometry_revision`] to watch only spatial
+    /// changes, [`GraphProjection::order_revision`] for `z_index` changes, or
+    /// [`GraphProjection::style_revision`] for metadata/styling edits.
     #[must_use]
     pub fn revision(&self) -> Revision {
         self.revision
+    }
+
+    /// Returns the spatial/geometry revision of this projection.
+    ///
+    /// This changes only when node origins/sizes/collapsed state, port anchor
+    /// offsets, edge hidden flags, or node-view membership change. Edits that
+    /// touch only `z_index`, `hit_radius`, or host view `meta` leave this
+    /// revision unchanged so [`GraphComputed`](crate::GraphComputed) can skip
+    /// geometry and edge-routing work.
+    #[must_use]
+    pub fn geometry_revision(&self) -> Revision {
+        self.geometry_changes.revision()
+    }
+
+    /// Returns the draw/hit-order revision of this projection.
+    ///
+    /// This changes when a node or edge view's `z_index` changes (or when a
+    /// node view is added/removed, or an edge view with non-zero `z_index` is
+    /// removed).
+    #[must_use]
+    pub fn order_revision(&self) -> Revision {
+        self.order_revision
+    }
+
+    /// Returns the style/metadata revision of this projection.
+    ///
+    /// This changes when view metadata, hit radii, or `z_index` values are
+    /// updated without necessarily affecting node bounds or edge routes.
+    #[must_use]
+    pub fn style_revision(&self) -> Revision {
+        self.style_revision
+    }
+
+    pub(crate) fn geometry_changes_since(
+        &self,
+        since: Revision,
+    ) -> ChangeDelta<'_, ProjectionChange> {
+        self.geometry_changes.changes_since(since)
     }
 
     /// Sets the view state for a node and returns the previous view, if any.
@@ -176,13 +228,30 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
     /// This does not check that the node exists in a document. That separation
     /// lets hosts build or update projections before document reconciliation.
     pub fn set_node_view(&mut self, node: NodeId, view: NodeView<NV>) -> Option<NodeView<NV>> {
+        let (geometry_changed, order_changed) = match self.node_views.get(&node) {
+            None => (true, true),
+            Some(prev) => (
+                prev.origin != view.origin
+                    || prev.size != view.size
+                    || prev.collapsed != view.collapsed,
+                prev.z_index != view.z_index,
+            ),
+        };
+        let previous = self.node_views.insert(node, view);
         self.revision.bump();
-        self.node_views.insert(node, view)
+        self.style_revision.bump();
+        if geometry_changed {
+            self.geometry_changes.record(ProjectionChange::Node(node));
+        }
+        if order_changed {
+            self.order_revision.bump();
+        }
+        previous
     }
 
     /// Mutates the view state for `node` in place.
     ///
-    /// Returns `None` and leaves the projection revision unchanged when `node`
+    /// Returns `None` and leaves projection revisions unchanged when `node`
     /// does not have a stored view.
     pub fn update_node_view<R>(
         &mut self,
@@ -190,30 +259,56 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
         update: impl FnOnce(&mut NodeView<NV>) -> R,
     ) -> Option<R> {
         let view = self.node_views.get_mut(&node)?;
+        let prev_origin = view.origin;
+        let prev_size = view.size;
+        let prev_collapsed = view.collapsed;
+        let prev_z = view.z_index;
         let result = update(view);
+        let geometry_changed = view.origin != prev_origin
+            || view.size != prev_size
+            || view.collapsed != prev_collapsed;
+        let order_changed = view.z_index != prev_z;
         self.revision.bump();
+        self.style_revision.bump();
+        if geometry_changed {
+            self.geometry_changes.record(ProjectionChange::Node(node));
+        }
+        if order_changed {
+            self.order_revision.bump();
+        }
         Some(result)
     }
 
     /// Moves the projected node by `delta` in world coordinates.
     ///
-    /// Returns `true` when the node view existed and was moved.
+    /// Returns `true` when the node view existed. Leaves revisions unchanged
+    /// when `delta` produces no origin change.
     pub fn translate_node(&mut self, node: NodeId, delta: Vec2) -> bool {
-        self.update_node_view(node, |view| {
-            view.origin += delta;
-        })
-        .is_some()
+        let Some(view) = self.node_views.get_mut(&node) else {
+            return false;
+        };
+        let prev_origin = view.origin;
+        view.origin += delta;
+        if view.origin != prev_origin {
+            self.revision.bump();
+            self.geometry_changes.record(ProjectionChange::Node(node));
+        }
+        true
     }
 
     /// Sets the projected node origin in world coordinates.
     ///
-    /// Returns the previous origin when the node view exists.
+    /// Returns the previous origin when the node view exists. Leaves revisions
+    /// unchanged when `origin` equals the current origin.
     pub fn set_node_origin(&mut self, node: NodeId, origin: Point) -> Option<Point> {
-        self.update_node_view(node, |view| {
-            let previous = view.origin;
+        let view = self.node_views.get_mut(&node)?;
+        let previous = view.origin;
+        if previous != origin {
             view.origin = origin;
-            previous
-        })
+            self.revision.bump();
+            self.geometry_changes.record(ProjectionChange::Node(node));
+        }
+        Some(previous)
     }
 
     /// Sets the view state for a port and returns the previous view, if any.
@@ -222,8 +317,39 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
     /// the owning node has a [`NodeView`], using a zero offset and the default
     /// hit radius.
     pub fn set_port_view(&mut self, port: PortId, view: PortView<PV>) -> Option<PortView<PV>> {
+        let prev_offset = self
+            .port_views
+            .get(&port)
+            .map_or(Vec2::ZERO, |prev| prev.anchor_offset);
+        let geometry_changed = prev_offset != view.anchor_offset;
+        let previous = self.port_views.insert(port, view);
         self.revision.bump();
-        self.port_views.insert(port, view)
+        self.style_revision.bump();
+        if geometry_changed {
+            self.geometry_changes.record(ProjectionChange::Port(port));
+        }
+        previous
+    }
+
+    /// Mutates the view state for `port` in place.
+    ///
+    /// Returns `None` and leaves projection revisions unchanged when `port`
+    /// does not have a stored view.
+    pub fn update_port_view<R>(
+        &mut self,
+        port: PortId,
+        update: impl FnOnce(&mut PortView<PV>) -> R,
+    ) -> Option<R> {
+        let view = self.port_views.get_mut(&port)?;
+        let prev_offset = view.anchor_offset;
+        let result = update(view);
+        let geometry_changed = view.anchor_offset != prev_offset;
+        self.revision.bump();
+        self.style_revision.bump();
+        if geometry_changed {
+            self.geometry_changes.record(ProjectionChange::Port(port));
+        }
+        Some(result)
     }
 
     /// Sets the view state for an edge and returns the previous view, if any.
@@ -231,8 +357,48 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
     /// Edge views are optional. Without one, live edges are routed visibly with
     /// default hit ordering.
     pub fn set_edge_view(&mut self, edge: EdgeId, view: EdgeView<EV>) -> Option<EdgeView<EV>> {
+        let (prev_hidden, prev_z) = self
+            .edge_views
+            .get(&edge)
+            .map_or((false, 0), |prev| (prev.hidden, prev.z_index));
+        let geometry_changed = prev_hidden != view.hidden;
+        let order_changed = prev_z != view.z_index;
+        let previous = self.edge_views.insert(edge, view);
         self.revision.bump();
-        self.edge_views.insert(edge, view)
+        self.style_revision.bump();
+        if geometry_changed {
+            self.geometry_changes.record(ProjectionChange::Edge(edge));
+        }
+        if order_changed {
+            self.order_revision.bump();
+        }
+        previous
+    }
+
+    /// Mutates the view state for `edge` in place.
+    ///
+    /// Returns `None` and leaves projection revisions unchanged when `edge`
+    /// does not have a stored view.
+    pub fn update_edge_view<R>(
+        &mut self,
+        edge: EdgeId,
+        update: impl FnOnce(&mut EdgeView<EV>) -> R,
+    ) -> Option<R> {
+        let view = self.edge_views.get_mut(&edge)?;
+        let prev_hidden = view.hidden;
+        let prev_z = view.z_index;
+        let result = update(view);
+        let geometry_changed = view.hidden != prev_hidden;
+        let order_changed = view.z_index != prev_z;
+        self.revision.bump();
+        self.style_revision.bump();
+        if geometry_changed {
+            self.geometry_changes.record(ProjectionChange::Edge(edge));
+        }
+        if order_changed {
+            self.order_revision.bump();
+        }
+        Some(result)
     }
 
     /// Removes a node view and returns it when present.
@@ -243,6 +409,9 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
         let removed = self.node_views.remove(&node);
         if removed.is_some() {
             self.revision.bump();
+            self.style_revision.bump();
+            self.order_revision.bump();
+            self.geometry_changes.record(ProjectionChange::Node(node));
         }
         removed
     }
@@ -252,8 +421,12 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
     /// The port can still have a computed anchor through default placement.
     pub fn remove_port_view(&mut self, port: PortId) -> Option<PortView<PV>> {
         let removed = self.port_views.remove(&port);
-        if removed.is_some() {
+        if let Some(ref view) = removed {
             self.revision.bump();
+            self.style_revision.bump();
+            if view.anchor_offset != Vec2::ZERO {
+                self.geometry_changes.record(ProjectionChange::Port(port));
+            }
         }
         removed
     }
@@ -264,8 +437,15 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
     /// anchors are live.
     pub fn remove_edge_view(&mut self, edge: EdgeId) -> Option<EdgeView<EV>> {
         let removed = self.edge_views.remove(&edge);
-        if removed.is_some() {
+        if let Some(ref view) = removed {
             self.revision.bump();
+            self.style_revision.bump();
+            if view.hidden {
+                self.geometry_changes.record(ProjectionChange::Edge(edge));
+            }
+            if view.z_index != 0 {
+                self.order_revision.bump();
+            }
         }
         removed
     }
@@ -314,8 +494,8 @@ impl<NV, PV, EV> GraphProjection<NV, PV, EV> {
 mod tests {
     use kurbo::{Point, Size, Vec2};
 
-    use super::{GraphProjection, NodeView};
-    use crate::ids::NodeId;
+    use super::{EdgeView, GraphProjection, NodeView, PortView};
+    use crate::ids::{EdgeId, NodeId, PortId};
 
     #[test]
     fn node_view_mutation_helpers_update_origin_and_revision() {
@@ -345,11 +525,96 @@ mod tests {
     #[test]
     fn missing_node_view_mutation_helpers_do_not_bump_revision() {
         let node = NodeId::from_parts(3, 0);
+        let port = PortId::from_parts(4, 0);
+        let edge = EdgeId::from_parts(5, 0);
         let mut projection = GraphProjection::<(), (), ()>::new();
         let initial = projection.revision();
 
         assert!(!projection.translate_node(node, Vec2::new(1.0, 0.0)));
         assert_eq!(projection.set_node_origin(node, Point::new(1.0, 2.0)), None);
+        assert_eq!(projection.update_port_view(port, |_| ()), None);
+        assert_eq!(projection.update_edge_view(edge, |_| ()), None);
         assert_eq!(projection.revision(), initial);
+    }
+
+    #[test]
+    fn projection_separates_geometry_order_and_style_revisions() {
+        let node = NodeId::from_parts(1, 0);
+        let port = PortId::from_parts(2, 0);
+        let edge = EdgeId::from_parts(3, 0);
+        let mut projection = GraphProjection::<&'static str, &'static str, &'static str>::new();
+
+        projection.set_node_view(
+            node,
+            NodeView::new(Point::new(0.0, 0.0), Size::new(100.0, 60.0), "idle"),
+        );
+        projection.set_port_view(port, PortView::new("value-0"));
+        projection.set_edge_view(edge, EdgeView::new("normal"));
+
+        let geom_rev = projection.geometry_revision();
+        let order_rev = projection.order_revision();
+        let style_rev = projection.style_revision();
+
+        // Metadata-only updates leave geometry and order revisions untouched.
+        projection
+            .update_node_view(node, |view| view.meta = "running")
+            .expect("node view exists");
+        projection
+            .update_port_view(port, |view| {
+                view.meta = "value-1";
+                view.hit_radius = 12.0;
+            })
+            .expect("port view exists");
+        projection
+            .update_edge_view(edge, |view| view.meta = "highlighted")
+            .expect("edge view exists");
+
+        assert_eq!(
+            projection.geometry_revision(),
+            geom_rev,
+            "metadata and hit_radius edits must not bump geometry_revision"
+        );
+        assert_eq!(
+            projection.order_revision(),
+            order_rev,
+            "metadata edits must not bump order_revision"
+        );
+        assert!(
+            projection.style_revision() > style_rev,
+            "metadata edits must bump style_revision"
+        );
+
+        // z_index edits bump order_revision but not geometry_revision.
+        projection
+            .update_node_view(node, |view| view.z_index = 4)
+            .expect("node view exists");
+        assert_eq!(
+            projection.geometry_revision(),
+            geom_rev,
+            "z_index edits must not bump geometry_revision"
+        );
+        assert!(
+            projection.order_revision() > order_rev,
+            "z_index edits must bump order_revision"
+        );
+
+        let order_after_node_z = projection.order_revision();
+        projection
+            .update_edge_view(edge, |view| view.z_index = 2)
+            .expect("edge view exists");
+        assert_eq!(projection.geometry_revision(), geom_rev);
+        assert!(projection.order_revision() > order_after_node_z);
+
+        // Anchor offset and edge hidden changes bump geometry_revision.
+        projection
+            .update_port_view(port, |view| view.anchor_offset = Vec2::new(0.0, 4.0))
+            .expect("port view exists");
+        assert!(projection.geometry_revision() > geom_rev);
+
+        let geom_after_port = projection.geometry_revision();
+        projection
+            .update_edge_view(edge, |view| view.hidden = true)
+            .expect("edge view exists");
+        assert!(projection.geometry_revision() > geom_after_port);
     }
 }

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use crate::arena::Arena;
 use crate::compatibility::{ConnectionContext, PortCompatibility};
 use crate::ids::{EdgeId, NodeId, PortId};
-use crate::revision::Revision;
+use crate::revision::{ChangeDelta, ChangeLog, Revision};
 
 /// Semantic payload for one durable node.
 ///
@@ -97,6 +97,14 @@ pub enum ConnectError {
     DirectionMismatch,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DocChange {
+    Node(NodeId),
+    NodePorts(NodeId),
+    PortRemoved { port: PortId, owner: NodeId },
+    Edge(EdgeId),
+}
+
 /// Durable semantic graph document.
 ///
 /// `GraphDoc` owns node/port/edge topology and lightweight host metadata. It
@@ -116,6 +124,8 @@ pub struct GraphDoc<N = (), P = (), E = ()> {
     ports: Arena<PortId, PortRecord<P>>,
     edges: Arena<EdgeId, EdgeData<E>>,
     revision: Revision,
+    topology_changes: ChangeLog<DocChange>,
+    meta_revision: Revision,
 }
 
 impl<N, P, E> Default for GraphDoc<N, P, E> {
@@ -125,6 +135,8 @@ impl<N, P, E> Default for GraphDoc<N, P, E> {
             ports: Arena::new(),
             edges: Arena::new(),
             revision: Revision::new(),
+            topology_changes: ChangeLog::default(),
+            meta_revision: Revision::new(),
         }
     }
 }
@@ -140,14 +152,40 @@ impl<N, P, E> GraphDoc<N, P, E> {
         Self::default()
     }
 
-    /// Returns the current document revision.
+    /// Returns the current overall document revision.
     ///
     /// The revision changes after every successful topology or metadata
-    /// mutation. [`GraphComputed`](crate::GraphComputed) uses it to decide
-    /// whether semantic geometry may need to be rebuilt.
+    /// mutation. Use [`GraphDoc::topology_revision`] to watch only structural
+    /// changes, or [`GraphDoc::meta_revision`] to watch only metadata updates.
     #[must_use]
     pub fn revision(&self) -> Revision {
         self.revision
+    }
+
+    /// Returns the structural/topology revision of this document.
+    ///
+    /// This changes only when nodes, ports, or edges are added, removed, or
+    /// reordered. Metadata-only edits via [`GraphDoc::update_node_meta`],
+    /// [`GraphDoc::update_port_meta`], and [`GraphDoc::update_edge_meta`] leave
+    /// this revision unchanged so [`GraphComputed`](crate::GraphComputed) can
+    /// skip geometry rebuilds.
+    #[must_use]
+    pub fn topology_revision(&self) -> Revision {
+        self.topology_changes.revision()
+    }
+
+    /// Returns the metadata-only revision of this document.
+    ///
+    /// This changes when node, port, or edge metadata is mutated in place via
+    /// [`GraphDoc::update_node_meta`], [`GraphDoc::update_port_meta`], or
+    /// [`GraphDoc::update_edge_meta`].
+    #[must_use]
+    pub fn meta_revision(&self) -> Revision {
+        self.meta_revision
+    }
+
+    pub(crate) fn topology_changes_since(&self, since: Revision) -> ChangeDelta<'_, DocChange> {
+        self.topology_changes.changes_since(since)
     }
 
     /// Returns the number of live nodes.
@@ -192,11 +230,13 @@ impl<N, P, E> GraphDoc<N, P, E> {
     /// later reused, the generation changes so stale ids do not refer to the new
     /// node.
     pub fn add_node(&mut self, data: NodeData<N>) -> NodeId {
-        self.revision.bump();
-        self.nodes.insert(NodeRecord {
+        let node = self.nodes.insert(NodeRecord {
             data,
             ports: Vec::new(),
-        })
+        });
+        self.revision.bump();
+        self.topology_changes.record(DocChange::Node(node));
+        node
     }
 
     /// Removes a node and cascades through its ports and connected edges.
@@ -212,6 +252,7 @@ impl<N, P, E> GraphDoc<N, P, E> {
         }
         let removed = self.nodes.remove(node)?;
         self.revision.bump();
+        self.topology_changes.record(DocChange::Node(node));
         Some(removed.data)
     }
 
@@ -232,6 +273,7 @@ impl<N, P, E> GraphDoc<N, P, E> {
         });
         node.ports.push(port);
         self.revision.bump();
+        self.topology_changes.record(DocChange::NodePorts(owner));
         Some(port)
     }
 
@@ -250,6 +292,10 @@ impl<N, P, E> GraphDoc<N, P, E> {
             node.ports.retain(|candidate| *candidate != port);
         }
         self.revision.bump();
+        self.topology_changes.record(DocChange::PortRemoved {
+            port,
+            owner: record.data.owner,
+        });
         Some(record.data)
     }
 
@@ -282,6 +328,7 @@ impl<N, P, E> GraphDoc<N, P, E> {
             .edges
             .push(edge);
         self.revision.bump();
+        self.topology_changes.record(DocChange::Edge(edge));
         Ok(edge)
     }
 
@@ -353,6 +400,7 @@ impl<N, P, E> GraphDoc<N, P, E> {
             input.edges.retain(|candidate| *candidate != edge);
         }
         self.revision.bump();
+        self.topology_changes.record(DocChange::Edge(edge));
         Some(removed)
     }
 
@@ -374,11 +422,11 @@ impl<N, P, E> GraphDoc<N, P, E> {
         self.edges.get(edge)
     }
 
-    /// Mutates host-defined node metadata and bumps the document revision.
+    /// Mutates host-defined node metadata and bumps the document and metadata revisions.
     ///
-    /// This is the intended way to edit node metadata in place without exposing
-    /// topology internals. Returns `None` and leaves the revision unchanged when
-    /// `node` is not live.
+    /// This leaves [`GraphDoc::topology_revision`] unchanged because node
+    /// metadata does not affect graph structure or geometry. Returns `None` and
+    /// leaves revisions unchanged when `node` is not live.
     pub fn update_node_meta<R, F>(&mut self, node: NodeId, update: F) -> Option<R>
     where
         F: FnOnce(&mut N) -> R,
@@ -386,14 +434,15 @@ impl<N, P, E> GraphDoc<N, P, E> {
         let record = self.nodes.get_mut(node)?;
         let result = update(&mut record.data.meta);
         self.revision.bump();
+        self.meta_revision.bump();
         Some(result)
     }
 
-    /// Mutates host-defined port metadata and bumps the document revision.
+    /// Mutates host-defined port metadata and bumps the document and metadata revisions.
     ///
-    /// This preserves the port owner, direction, and edge list while letting the
-    /// host update its own semantic payload. Returns `None` and leaves the
-    /// revision unchanged when `port` is not live.
+    /// This preserves the port owner, direction, and edge list, and leaves
+    /// [`GraphDoc::topology_revision`] unchanged. Returns `None` and leaves
+    /// revisions unchanged when `port` is not live.
     pub fn update_port_meta<R, F>(&mut self, port: PortId, update: F) -> Option<R>
     where
         F: FnOnce(&mut P) -> R,
@@ -401,14 +450,15 @@ impl<N, P, E> GraphDoc<N, P, E> {
         let record = self.ports.get_mut(port)?;
         let result = update(&mut record.data.meta);
         self.revision.bump();
+        self.meta_revision.bump();
         Some(result)
     }
 
-    /// Mutates host-defined edge metadata and bumps the document revision.
+    /// Mutates host-defined edge metadata and bumps the document and metadata revisions.
     ///
-    /// This preserves the edge endpoints while letting the host update its own
-    /// semantic payload. Returns `None` and leaves the revision unchanged when
-    /// `edge` is not live.
+    /// This preserves the edge endpoints and leaves
+    /// [`GraphDoc::topology_revision`] unchanged. Returns `None` and leaves
+    /// revisions unchanged when `edge` is not live.
     pub fn update_edge_meta<R, F>(&mut self, edge: EdgeId, update: F) -> Option<R>
     where
         F: FnOnce(&mut E) -> R,
@@ -416,6 +466,7 @@ impl<N, P, E> GraphDoc<N, P, E> {
         let edge_data = self.edges.get_mut(edge)?;
         let result = update(&mut edge_data.meta);
         self.revision.bump();
+        self.meta_revision.bump();
         Some(result)
     }
 
@@ -578,6 +629,8 @@ mod tests {
         let edge = doc.add_edge(output, input, "edge").unwrap();
 
         let before = doc.revision();
+        let before_topology = doc.topology_revision();
+        let before_meta = doc.meta_revision();
         let old_node = doc
             .update_node_meta(source, |meta| {
                 let old = *meta;
@@ -587,8 +640,18 @@ mod tests {
             .expect("node exists");
         assert_eq!(old_node, "source");
         assert!(doc.revision() > before);
+        assert_eq!(
+            doc.topology_revision(),
+            before_topology,
+            "node metadata edits must not bump topology_revision"
+        );
+        assert!(
+            doc.meta_revision() > before_meta,
+            "node metadata edits must bump meta_revision"
+        );
         assert_eq!(doc.node(source).unwrap().meta, "renamed source");
 
+        let meta_after_node = doc.meta_revision();
         let old_port = doc
             .update_port_meta(output, |meta| {
                 let old = *meta;
@@ -597,11 +660,18 @@ mod tests {
             })
             .expect("port exists");
         assert_eq!(old_port, "out");
+        assert_eq!(
+            doc.topology_revision(),
+            before_topology,
+            "port metadata edits must not bump topology_revision"
+        );
+        assert!(doc.meta_revision() > meta_after_node);
         let output_data = doc.port(output).unwrap();
         assert_eq!(output_data.owner, source);
         assert_eq!(output_data.direction, PortDirection::Output);
         assert_eq!(output_data.meta, "renamed out");
 
+        let meta_after_port = doc.meta_revision();
         let old_edge = doc
             .update_edge_meta(edge, |meta| {
                 let old = *meta;
@@ -610,12 +680,22 @@ mod tests {
             })
             .expect("edge exists");
         assert_eq!(old_edge, "edge");
+        assert_eq!(
+            doc.topology_revision(),
+            before_topology,
+            "edge metadata edits must not bump topology_revision"
+        );
+        assert!(doc.meta_revision() > meta_after_port);
         let edge_data = doc.edge(edge).unwrap();
         assert_eq!(edge_data.output, output);
         assert_eq!(edge_data.input, input);
         assert_eq!(edge_data.meta, "renamed edge");
 
         let _ = doc.remove_edge(edge);
+        assert!(
+            doc.topology_revision() > before_topology,
+            "structural removal must bump topology_revision"
+        );
         let after_remove = doc.revision();
         assert_eq!(doc.update_edge_meta(edge, |_| ()), None);
         assert_eq!(doc.revision(), after_remove);

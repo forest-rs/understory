@@ -21,20 +21,34 @@ pub enum DerivePhase {
     EdgeRouting,
     /// Recompute visibility sets.
     Visibility,
+    /// Recompute edge-creation preview state.
+    Preview,
+}
+
+/// Whether a derive phase rebuilt everything or updated only a targeted subset.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DeriveMode {
+    /// Rebuilt the full phase across the graph.
+    #[default]
+    Full,
+    /// Recomputed only the dirty neighborhood affected by recent edits.
+    Targeted,
 }
 
 /// Lightweight derive metrics for one rebuild phase.
 ///
-/// Metrics describe the current graph size, not necessarily the exact number of
-/// entries touched by a targeted rebuild. They are meant for logging, debug UI,
-/// and broad performance tracking.
+/// Counts report the entities actually touched during that phase, together with
+/// whether the phase ran in [`DeriveMode::Full`] or [`DeriveMode::Targeted`]
+/// mode.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeriveMetrics {
-    /// Number of nodes touched.
+    /// Whether this phase ran as a full rebuild or targeted incremental update.
+    pub mode: DeriveMode,
+    /// Number of nodes touched by this phase.
     pub nodes: usize,
-    /// Number of ports touched.
+    /// Number of ports touched by this phase.
     pub ports: usize,
-    /// Number of edges touched.
+    /// Number of edges touched by this phase.
     pub edges: usize,
 }
 
