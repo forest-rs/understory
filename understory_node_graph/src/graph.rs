@@ -5,8 +5,10 @@
 
 use alloc::vec::Vec;
 
+use hashbrown::HashSet;
+
 use crate::arena::Arena;
-use crate::compatibility::{ConnectionContext, PortCompatibility};
+use crate::compatibility::{CompatibilityDecision, ConnectionContext, PortCompatibility};
 use crate::ids::{EdgeId, GraphElementId, NodeId, PortId};
 use crate::revision::{ChangeDelta, ChangeLog, Revision};
 
@@ -272,6 +274,22 @@ impl<N, P, E> GraphDoc<N, P, E> {
     /// the owner's port list; anchor placement later uses that list order to
     /// distribute input and output ports along the node edge.
     pub fn add_port(&mut self, owner: NodeId, direction: PortDirection, meta: P) -> Option<PortId> {
+        let len = self.nodes.get(owner)?.ports.len();
+        self.insert_port_at(owner, len, direction, meta)
+    }
+
+    /// Inserts a new port under `owner` at `index` in the owner's port list.
+    ///
+    /// Returns `None` when `owner` is not a live node. If `index` exceeds the
+    /// owner's current port count, the port is appended at the end. Existing
+    /// [`PortId`]s and connected edges are preserved.
+    pub fn insert_port_at(
+        &mut self,
+        owner: NodeId,
+        index: usize,
+        direction: PortDirection,
+        meta: P,
+    ) -> Option<PortId> {
         let node = self.nodes.get_mut(owner)?;
         let port = self.ports.insert(PortRecord {
             data: PortData {
@@ -281,10 +299,47 @@ impl<N, P, E> GraphDoc<N, P, E> {
             },
             edges: Vec::new(),
         });
-        node.ports.push(port);
+        let insert_at = index.min(node.ports.len());
+        node.ports.insert(insert_at, port);
         self.revision.bump();
         self.topology_changes.record(DocChange::NodePorts(owner));
         Some(port)
+    }
+
+    /// Reorders the port list of `owner` to match `new_order`, preserving all
+    /// [`PortId`]s and connected edges.
+    ///
+    /// `new_order` must be an exact permutation of `owner`'s current ports.
+    /// Returns `false` and leaves the document unchanged if `owner` is not live
+    /// or `new_order` is not a valid permutation. Returns `true` without
+    /// bumping revisions when `new_order` already matches the current order.
+    pub fn reorder_ports(&mut self, owner: NodeId, new_order: &[PortId]) -> bool {
+        let Some(current_ports) = self.nodes.get(owner).map(|node| node.ports.as_slice()) else {
+            return false;
+        };
+        if new_order.len() != current_ports.len() {
+            return false;
+        }
+        if new_order == current_ports {
+            return true;
+        }
+
+        let mut seen = HashSet::with_capacity(new_order.len());
+        for &port in new_order {
+            if !seen.insert(port) {
+                return false;
+            }
+            if self.port(port).is_none_or(|data| data.owner != owner) {
+                return false;
+            }
+        }
+
+        let node = self.nodes.get_mut(owner).expect("checked above");
+        node.ports.clear();
+        node.ports.extend_from_slice(new_order);
+        self.revision.bump();
+        self.topology_changes.record(DocChange::NodePorts(owner));
+        true
     }
 
     /// Removes a port and all connected edges.
@@ -356,8 +411,26 @@ impl<N, P, E> GraphDoc<N, P, E> {
     where
         C: PortCompatibility<N, P, E>,
     {
+        self.check_connect_with(output, input, policy)
+            .map(|decision| decision.is_compatible())
+    }
+
+    /// Evaluates whether `output` may connect to `input` under `policy`,
+    /// returning a [`CompatibilityDecision`] that may include a rejection reason.
+    ///
+    /// This enforces the same base endpoint existence and output-to-input
+    /// direction checks as [`GraphDoc::can_connect_with`].
+    pub fn check_connect_with<C>(
+        &self,
+        output: PortId,
+        input: PortId,
+        policy: &C,
+    ) -> Result<CompatibilityDecision, ConnectError>
+    where
+        C: PortCompatibility<N, P, E>,
+    {
         let (output_port, input_port) = self.connect_endpoints(output, input)?;
-        Ok(policy.can_connect(ConnectionContext::new(
+        Ok(policy.check_connection(ConnectionContext::new(
             self,
             output,
             input,
@@ -805,5 +878,44 @@ mod tests {
         assert!(doc.incoming_edges(b).next().is_none());
         assert!(doc.outgoing_edges(b).next().is_none());
         assert!(doc.node_edges(b).next().is_none());
+    }
+
+    #[test]
+    fn insert_port_at_and_reorder_ports_preserve_ids_and_edges() {
+        let mut doc = GraphDoc::<(), &'static str, ()>::new();
+        let src = doc.add_node(NodeData { meta: () });
+        let dst = doc.add_node(NodeData { meta: () });
+        let p0 = doc.add_port(dst, PortDirection::Input, "p0").unwrap();
+        let p2 = doc.add_port(dst, PortDirection::Input, "p2").unwrap();
+        let p1 = doc
+            .insert_port_at(dst, 1, PortDirection::Input, "p1")
+            .unwrap();
+        let src_out = doc.add_port(src, PortDirection::Output, "out").unwrap();
+        let edge = doc.add_edge(src_out, p1, ()).unwrap();
+
+        assert_eq!(doc.node_ports(dst), Some(&[p0, p1, p2][..]));
+        assert_eq!(doc.port_edges(p1), Some(&[edge][..]));
+
+        let before_noop = doc.topology_revision();
+        assert!(doc.reorder_ports(dst, &[p0, p1, p2]));
+        assert_eq!(
+            doc.topology_revision(),
+            before_noop,
+            "identical port order should not bump topology_revision"
+        );
+
+        assert!(doc.reorder_ports(dst, &[p2, p0, p1]));
+        assert!(doc.topology_revision() > before_noop);
+        assert_eq!(doc.node_ports(dst), Some(&[p2, p0, p1][..]));
+        assert_eq!(doc.port_edges(p1), Some(&[edge][..]));
+        assert_eq!(doc.edge(edge).unwrap().input, p1);
+
+        // Invalid permutations are rejected without changing topology_revision.
+        let rev = doc.topology_revision();
+        assert!(!doc.reorder_ports(dst, &[p2, p0]));
+        assert!(!doc.reorder_ports(dst, &[p2, p0, p0]));
+        assert!(!doc.reorder_ports(dst, &[p2, p0, src_out]));
+        assert_eq!(doc.topology_revision(), rev);
+        assert_eq!(doc.node_ports(dst), Some(&[p2, p0, p1][..]));
     }
 }

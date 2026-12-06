@@ -9,7 +9,7 @@ use core::cmp::Ordering;
 use hashbrown::{HashMap, HashSet};
 use kurbo::{Insets, Point, Rect, Vec2};
 
-use crate::compatibility::{AllowAllPortConnections, PortCompatibility};
+use crate::compatibility::{AllowAllPortConnections, CompatibilityDecision, PortCompatibility};
 use crate::element::HitTarget;
 use crate::graph::{DocChange, GraphDoc, PortDirection};
 use crate::ids::{EdgeId, NodeId, PortId};
@@ -38,12 +38,11 @@ const DEFAULT_TARGETED_REBUILD_LIMIT: usize = 128;
 /// - and hit-test surfaces.
 ///
 /// `GraphComputed` tracks structural/spatial revisions separately from metadata
-/// and `z_index` revisions. Metadata-only updates do not trigger geometry or
-/// routing rebuilds, `z_index`-only edits refresh visibility/order without
-/// recomputing geometry, and localized structural or spatial edits recompute
-/// only the affected neighborhood (falling back cleanly to a full rebuild once
-/// the dirty set exceeds [`GraphComputed::targeted_rebuild_limit`] or a source
-/// change log overflows).
+/// and `z_index` revisions. Metadata-only updates refresh compatibility for
+/// snapped edge previews without rerouting. Edits to `z_index` refresh visibility
+/// and order. Localized structural or spatial edits recompute only the affected
+/// neighborhood, falling back to a full rebuild when the dirty set exceeds
+/// [`GraphComputed::targeted_rebuild_limit`] or a source change log overflows.
 ///
 /// `GraphComputed` is a cache, not an owner. If the document, projection, or
 /// session changes, call `rebuild` before using query or hit-test results.
@@ -58,6 +57,7 @@ pub struct GraphComputed {
     revision: Revision,
     initialized: bool,
     doc_topology_revision: Revision,
+    doc_meta_revision: Revision,
     projection_geometry_revision: Revision,
     projection_order_revision: Revision,
     session_revision: Revision,
@@ -70,15 +70,60 @@ pub struct GraphComputed {
 ///
 /// This appears while [`InteractionState::CreateEdge`] is active. A renderer can
 /// draw the route exactly like a normal edge while styling the target according
-/// to whether a hovered port is compatible.
+/// to whether a hovered port is compatible, and optionally displaying
+/// [`EdgePreview::compatibility_reason`] when rejected.
 #[derive(Clone, Debug)]
 pub struct EdgePreview {
-    /// Source/output port that started the gesture.
+    /// Port that started the edge-creation gesture (either output or input).
     pub from: PortId,
     /// Target endpoint for the preview.
     pub target: EdgePreviewTarget,
-    /// Realized route geometry for the preview edge.
+    /// Realized route geometry for the preview edge, routed canonically from
+    /// output to input.
     pub route: RoutedEdge,
+    compatibility_decision: Option<CompatibilityDecision>,
+}
+
+impl EdgePreview {
+    /// Returns the compatibility decision for the currently snapped candidate
+    /// port, or `None` when the preview is following the pointer unsnapped.
+    #[must_use]
+    pub fn compatibility_decision(&self) -> Option<&CompatibilityDecision> {
+        self.compatibility_decision.as_ref()
+    }
+
+    /// Returns the diagnostic rejection reason when the preview is snapped to
+    /// an incompatible candidate port and the compatibility policy supplied a
+    /// reason.
+    #[must_use]
+    pub fn compatibility_reason(&self) -> Option<&str> {
+        self.compatibility_decision
+            .as_ref()
+            .and_then(CompatibilityDecision::reason)
+    }
+
+    /// Resolves the canonical `(output, input)` port pair when the preview is
+    /// snapped to a candidate port, regardless of whether the gesture started
+    /// from an output or an input port.
+    ///
+    /// Returns `None` when the preview is unsnapped or either port is no longer
+    /// live in `doc`.
+    #[must_use]
+    pub fn resolved_endpoints<N, P, E>(&self, doc: &GraphDoc<N, P, E>) -> Option<(PortId, PortId)> {
+        let EdgePreviewTarget::Port {
+            port: candidate, ..
+        } = self.target
+        else {
+            return None;
+        };
+        let from_data = doc.port(self.from)?;
+        let candidate_data = doc.port(candidate)?;
+        match (from_data.direction, candidate_data.direction) {
+            (PortDirection::Output, PortDirection::Input) => Some((self.from, candidate)),
+            (PortDirection::Input, PortDirection::Output) => Some((candidate, self.from)),
+            _ => None,
+        }
+    }
 }
 
 /// Target endpoint for an edge-creation preview.
@@ -178,6 +223,7 @@ impl Default for GraphComputed {
             revision: Revision::new(),
             initialized: false,
             doc_topology_revision: Revision::new(),
+            doc_meta_revision: Revision::new(),
             projection_geometry_revision: Revision::new(),
             projection_order_revision: Revision::new(),
             session_revision: Revision::new(),
@@ -279,6 +325,34 @@ impl GraphComputed {
     #[must_use]
     pub fn edge_route(&self, edge: EdgeId) -> Option<&RoutedEdge> {
         self.edge_routes.get(&edge)
+    }
+
+    /// Routes an ephemeral overlay edge between two live port anchors without
+    /// mutating [`GraphDoc`].
+    ///
+    /// Returns `None` if either port does not currently have a computed anchor.
+    /// This calls [`EdgeRouter::route`] with `edge: None`, making it suitable
+    /// for host-rendered overlays such as provisional links, dynamic
+    /// dependencies, or provenance paths.
+    #[must_use]
+    pub fn route_ephemeral_edge<R>(
+        &self,
+        output: PortId,
+        input: PortId,
+        router: &R,
+    ) -> Option<RoutedEdge>
+    where
+        R: EdgeRouter,
+    {
+        let output_anchor = self.port_anchor(output)?;
+        let input_anchor = self.port_anchor(input)?;
+        Some(router.route(
+            None,
+            &RouteContext {
+                output_anchor,
+                input_anchor,
+            },
+        ))
     }
 
     /// Returns the currently visible nodes in back-to-front draw order
@@ -397,9 +471,16 @@ impl GraphComputed {
             || invalidation.has_cause(GraphInvalidationCause::Session)
             || invalidation.has_cause(GraphInvalidationCause::Viewport)
             || invalidation.has_cause(GraphInvalidationCause::Visibility);
-        let preview_dirty = (geometry_dirty || visibility_dirty)
+        let preview_route_dirty = visibility_dirty
             && (self.preview.is_some()
                 || matches!(session.interaction(), InteractionState::CreateEdge { .. }));
+        let doc_meta_revision = doc.meta_revision();
+        let preview_compatibility_dirty = self.doc_meta_revision != doc_meta_revision
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| matches!(preview.target, EdgePreviewTarget::Port { .. }));
+        let preview_dirty = preview_route_dirty || preview_compatibility_dirty;
 
         if let Some(geometry_plan) = geometry_plan {
             match &geometry_plan {
@@ -506,9 +587,14 @@ impl GraphComputed {
 
         if preview_dirty {
             observer.derive_begin(DerivePhase::Preview);
-            let preview_metrics = self.rebuild_preview(doc, session, router, compatibility);
+            let preview_metrics = if preview_route_dirty {
+                self.rebuild_preview(doc, session, router, compatibility)
+            } else {
+                self.refresh_preview_compatibility(doc, compatibility)
+            };
             observer.derive_end(DerivePhase::Preview, preview_metrics);
         }
+        self.doc_meta_revision = doc_meta_revision;
 
         let rebuilt = geometry_dirty || visibility_dirty || preview_dirty;
         if rebuilt {
@@ -682,7 +768,7 @@ impl GraphComputed {
         for (node, _) in doc.iter_nodes() {
             touched_nodes += 1;
             if let Some(view) = projection.node_view(node) {
-                self.node_bounds.insert(node, view.rect());
+                self.node_bounds.insert(node, view.effective_rect());
             }
         }
         touched_nodes
@@ -703,7 +789,7 @@ impl GraphComputed {
             }
             match projection.node_view(node) {
                 Some(view) => {
-                    self.node_bounds.insert(node, view.rect());
+                    self.node_bounds.insert(node, view.effective_rect());
                 }
                 None => {
                     self.node_bounds.remove(&node);
@@ -772,7 +858,7 @@ impl GraphComputed {
                 continue;
             };
             let route = router.route(
-                edge,
+                Some(edge),
                 &RouteContext {
                     output_anchor,
                     input_anchor,
@@ -850,6 +936,27 @@ impl GraphComputed {
             return removed;
         };
 
+        if node_view.collapsed {
+            let rect = node_view.effective_rect();
+            let mid_y = rect.y0 + rect.height() * 0.5;
+            let mut touched_ports = 0_usize;
+            for port in ports.iter().copied() {
+                let Some(port_data) = doc.port(port) else {
+                    if self.port_anchors.remove(&port).is_some() {
+                        touched_ports += 1;
+                    }
+                    continue;
+                };
+                let x = match port_data.direction {
+                    PortDirection::Input => rect.x0,
+                    PortDirection::Output => rect.x1,
+                };
+                self.port_anchors.insert(port, Point::new(x, mid_y));
+                touched_ports += 1;
+            }
+            return touched_ports;
+        }
+
         let input_count = ports
             .iter()
             .filter(|port| matches!(doc.port(**port), Some(data) if data.direction == PortDirection::Input))
@@ -918,7 +1025,7 @@ impl GraphComputed {
             return;
         };
         let route = router.route(
-            edge,
+            Some(edge),
             &RouteContext {
                 output_anchor,
                 input_anchor,
@@ -936,6 +1043,13 @@ impl GraphComputed {
         let mut best: Option<(PortId, f64)> = None;
 
         for (port, anchor) in &self.port_anchors {
+            if let Some(port_data) = doc.port(*port)
+                && projection
+                    .node_view(port_data.owner)
+                    .is_some_and(|view| view.collapsed)
+            {
+                continue;
+            }
             let hit_radius = projection
                 .port_view(*port)
                 .map_or(DEFAULT_PORT_HIT_RADIUS, |view| view.hit_radius);
@@ -1033,7 +1147,17 @@ impl GraphComputed {
             };
         };
 
-        let Some(output_anchor) = self.port_anchors.get(&from).copied() else {
+        let Some(from_data) = doc.port(from) else {
+            self.preview = None;
+            return DeriveMetrics {
+                mode: DeriveMode::Targeted,
+                nodes: 0,
+                ports: 0,
+                edges: 0,
+            };
+        };
+
+        let Some(from_anchor) = self.port_anchors.get(&from).copied() else {
             self.preview = None;
             return DeriveMetrics {
                 mode: DeriveMode::Targeted,
@@ -1046,25 +1170,41 @@ impl GraphComputed {
         let pointer_world = session.viewport().view_to_world_point(pointer);
         let snapped_target = match session.hover() {
             Some(HitTarget::Port(port)) if port != from => {
-                self.preview_target(doc, from, port, compatibility)
+                self.preview_target(doc, from, from_data.direction, port, compatibility)
             }
             _ => None,
         };
 
-        let (target, input_anchor, touched_ports) = match snapped_target {
-            Some((port, compatible)) => {
+        let (target, other_anchor, compatibility_decision, touched_ports) = match snapped_target {
+            Some((port, decision)) => {
+                let compatible = decision.is_compatible();
                 let anchor = self
                     .port_anchors
                     .get(&port)
                     .copied()
                     .unwrap_or(pointer_world);
-                (EdgePreviewTarget::Port { port, compatible }, anchor, 2)
+                (
+                    EdgePreviewTarget::Port { port, compatible },
+                    anchor,
+                    Some(decision),
+                    2,
+                )
             }
-            None => (EdgePreviewTarget::Pointer(pointer_world), pointer_world, 1),
+            None => (
+                EdgePreviewTarget::Pointer(pointer_world),
+                pointer_world,
+                None,
+                1,
+            ),
+        };
+
+        let (output_anchor, input_anchor) = match from_data.direction {
+            PortDirection::Output => (from_anchor, other_anchor),
+            PortDirection::Input => (other_anchor, from_anchor),
         };
 
         let route = router.route(
-            EdgeId::from_parts(u32::MAX, 0),
+            None,
             &RouteContext {
                 output_anchor,
                 input_anchor,
@@ -1074,6 +1214,7 @@ impl GraphComputed {
             from,
             target,
             route,
+            compatibility_decision,
         });
         DeriveMetrics {
             mode: DeriveMode::Targeted,
@@ -1087,18 +1228,45 @@ impl GraphComputed {
         &self,
         doc: &GraphDoc<N, P, E>,
         from: PortId,
+        from_direction: PortDirection,
         port: PortId,
         compatibility: &C,
-    ) -> Option<(PortId, bool)>
+    ) -> Option<(PortId, CompatibilityDecision)>
     where
         C: PortCompatibility<N, P, E>,
     {
         let candidate = doc.port(port)?;
-        let compatible = match candidate.direction {
-            PortDirection::Input => doc.can_connect_with(from, port, compatibility).ok(),
-            PortDirection::Output => None,
-        }?;
-        Some((port, compatible))
+        let (output, input) = match (from_direction, candidate.direction) {
+            (PortDirection::Output, PortDirection::Input) => (from, port),
+            (PortDirection::Input, PortDirection::Output) => (port, from),
+            _ => return None,
+        };
+        let decision = doc.check_connect_with(output, input, compatibility).ok()?;
+        Some((port, decision))
+    }
+
+    fn refresh_preview_compatibility<N, P, E, C>(
+        &mut self,
+        doc: &GraphDoc<N, P, E>,
+        compatibility: &C,
+    ) -> DeriveMetrics
+    where
+        C: PortCompatibility<N, P, E>,
+    {
+        let mut metrics = DeriveMetrics {
+            mode: DeriveMode::Targeted,
+            ..DeriveMetrics::default()
+        };
+        if let Some(preview) = &mut self.preview
+            && let Some((output, input)) = preview.resolved_endpoints(doc)
+            && let EdgePreviewTarget::Port { compatible, .. } = &mut preview.target
+            && let Ok(decision) = doc.check_connect_with(output, input, compatibility)
+        {
+            *compatible = decision.is_compatible();
+            preview.compatibility_decision = Some(decision);
+            metrics.ports = 2;
+        }
+        metrics
     }
 }
 
@@ -1234,7 +1402,7 @@ mod tests {
     }
 
     impl EdgeRouter for CountingRouter {
-        fn route(&self, edge: crate::ids::EdgeId, cx: &RouteContext) -> RoutedEdge {
+        fn route(&self, edge: Option<crate::ids::EdgeId>, cx: &RouteContext) -> RoutedEdge {
             self.calls.set(self.calls.get() + 1);
             StraightEdgeRouter.route(edge, cx)
         }
@@ -1575,6 +1743,115 @@ mod tests {
             computed.preview().map(|preview| preview.target),
             Some(EdgePreviewTarget::Pointer(_))
         ));
+    }
+
+    #[test]
+    fn port_metadata_refreshes_only_preview_compatibility() {
+        use alloc::vec::Vec;
+
+        use crate::observe::{DeriveMetrics, DeriveMode, DerivePhase, GraphDeriveObserver};
+
+        struct MatchingPortTypes;
+
+        impl PortCompatibility<(), &str, ()> for MatchingPortTypes {
+            fn can_connect(&self, cx: ConnectionContext<'_, (), &str, ()>) -> bool {
+                cx.output_port().meta == cx.input_port().meta
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingObserver(Vec<(DerivePhase, DeriveMetrics)>);
+
+        impl GraphDeriveObserver for RecordingObserver {
+            fn derive_end(&mut self, phase: DerivePhase, metrics: DeriveMetrics) {
+                self.0.push((phase, metrics));
+            }
+        }
+
+        let mut doc = GraphDoc::<(), &str, ()>::new();
+        let source = doc.add_node(NodeData { meta: () });
+        let destination = doc.add_node(NodeData { meta: () });
+        let output = doc
+            .add_port(source, PortDirection::Output, "signal")
+            .unwrap();
+        let input = doc
+            .add_port(destination, PortDirection::Input, "signal")
+            .unwrap();
+        doc.add_edge(output, input, ()).unwrap();
+
+        let mut projection = GraphProjection::<(), (), ()>::new();
+        for (node, x) in [(source, 0.0), (destination, 180.0)] {
+            projection.set_node_view(
+                node,
+                NodeView::new(Point::new(x, 0.0), Size::new(80.0, 60.0), ()),
+            );
+        }
+        let mut session = GraphSession::new(Rect::new(0.0, 0.0, 400.0, 240.0));
+        session.set_interaction(crate::session::InteractionState::CreateEdge {
+            from: output,
+            pointer: Point::new(180.0, 30.0),
+        });
+        session.set_hover(Some(HitTarget::Port(input)));
+
+        let mut computed = GraphComputed::new();
+        let mut invalidation = GraphInvalidation::new();
+        let router = CountingRouter::new();
+        let mut observer = RecordingObserver::default();
+        let mut rebuild = |computed: &mut GraphComputed,
+                           doc: &GraphDoc<(), &'static str, ()>,
+                           observer: &mut RecordingObserver| {
+            computed.rebuild_with_compatibility(
+                doc,
+                &projection,
+                &session,
+                &mut invalidation,
+                &router,
+                &MatchingPortTypes,
+                observer,
+            )
+        };
+
+        assert!(rebuild(&mut computed, &doc, &mut observer));
+        assert_eq!(router.calls(), 2);
+        assert_eq!(
+            computed.preview().unwrap().target,
+            EdgePreviewTarget::Port {
+                port: input,
+                compatible: true
+            },
+        );
+
+        doc.update_port_meta(input, |meta| *meta = "other").unwrap();
+        observer.0.clear();
+        assert!(rebuild(&mut computed, &doc, &mut observer));
+        let preview = computed.preview().unwrap();
+        assert_eq!(
+            preview.target,
+            EdgePreviewTarget::Port {
+                port: input,
+                compatible: false
+            }
+        );
+        assert_eq!(
+            preview.compatibility_decision(),
+            Some(&crate::CompatibilityDecision::incompatible()),
+        );
+        assert_eq!(router.calls(), 2);
+        assert_eq!(
+            observer.0,
+            [(
+                DerivePhase::Preview,
+                DeriveMetrics {
+                    mode: DeriveMode::Targeted,
+                    nodes: 0,
+                    ports: 2,
+                    edges: 0
+                }
+            )],
+        );
+        observer.0.clear();
+        assert!(!rebuild(&mut computed, &doc, &mut observer));
+        assert!(observer.0.is_empty());
     }
 
     #[test]
@@ -2206,5 +2483,319 @@ mod tests {
         ));
         assert_eq!(router.calls(), 2);
         assert_eq!(computed.visible_nodes(), &[offscreen, back, front]);
+    }
+
+    #[test]
+    fn collapsed_node_updates_bounds_folds_anchors_and_skips_port_hits() {
+        let mut doc = GraphDoc::<(), (), ()>::new();
+        let a = doc.add_node(NodeData { meta: () });
+        let b = doc.add_node(NodeData { meta: () });
+        let a_in1 = doc.add_port(a, PortDirection::Input, ()).unwrap();
+        let a_in2 = doc.add_port(a, PortDirection::Input, ()).unwrap();
+        let a_out1 = doc.add_port(a, PortDirection::Output, ()).unwrap();
+        let a_out2 = doc.add_port(a, PortDirection::Output, ()).unwrap();
+        let b_in = doc.add_port(b, PortDirection::Input, ()).unwrap();
+        let edge = doc.add_edge(a_out2, b_in, ()).unwrap();
+
+        let mut projection = GraphProjection::<(), (), ()>::new();
+        projection.set_node_view(
+            a,
+            NodeView::new(Point::new(10.0, 20.0), Size::new(120.0, 100.0), ()),
+        );
+        projection.set_node_view(
+            b,
+            NodeView::new(Point::new(220.0, 20.0), Size::new(100.0, 100.0), ()),
+        );
+
+        let session = GraphSession::new(Rect::new(0.0, 0.0, 400.0, 200.0));
+        let mut computed = GraphComputed::new();
+        let mut invalidation = GraphInvalidation::new();
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &StraightEdgeRouter,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_ne!(computed.port_anchor(a_in1), computed.port_anchor(a_in2));
+        assert_ne!(computed.port_anchor(a_out1), computed.port_anchor(a_out2));
+
+        // Collapse with default collapsed height (32.0).
+        projection.update_node_view(a, |view| view.collapsed = true);
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &StraightEdgeRouter,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(
+            computed.node_bounds(a),
+            Some(Rect::from_origin_size((10.0, 20.0), (120.0, 32.0)))
+        );
+        let folded_in = Point::new(10.0, 36.0);
+        let folded_out = Point::new(130.0, 36.0);
+        assert_eq!(computed.port_anchor(a_in1), Some(folded_in));
+        assert_eq!(computed.port_anchor(a_in2), Some(folded_in));
+        assert_eq!(computed.port_anchor(a_out1), Some(folded_out));
+        assert_eq!(computed.port_anchor(a_out2), Some(folded_out));
+        assert_eq!(computed.edge_route(edge).unwrap().points[0], folded_out);
+
+        // Clicking below collapsed header misses the node; clicking on folded anchor hits the node, not a folded port.
+        assert_eq!(
+            computed.hit_test_world(&doc, &projection, Point::new(50.0, 90.0)),
+            None
+        );
+        assert_eq!(
+            computed.hit_test_world(&doc, &projection, folded_in),
+            Some(HitTarget::Node(a))
+        );
+
+        // Custom collapsed_size is honored.
+        projection.update_node_view(a, |view| {
+            view.collapsed_size = Some(Size::new(90.0, 24.0));
+        });
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &StraightEdgeRouter,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(
+            computed.node_bounds(a),
+            Some(Rect::from_origin_size((10.0, 20.0), (90.0, 24.0)))
+        );
+        assert_eq!(computed.port_anchor(a_out1), Some(Point::new(100.0, 32.0)));
+    }
+
+    #[test]
+    fn ephemeral_routing_bidirectional_create_edge_and_compatibility_reasons() {
+        use crate::compatibility::CompatibilityDecision;
+        use crate::routing::OrthogonalEdgeRouter;
+
+        struct TypedWithReason;
+
+        impl<N, E> PortCompatibility<N, &'static str, E> for TypedWithReason {
+            fn can_connect(&self, cx: ConnectionContext<'_, N, &'static str, E>) -> bool {
+                cx.output_port().meta == cx.input_port().meta
+            }
+
+            fn check_connection(
+                &self,
+                cx: ConnectionContext<'_, N, &'static str, E>,
+            ) -> CompatibilityDecision {
+                if self.can_connect(cx) {
+                    CompatibilityDecision::Compatible
+                } else {
+                    CompatibilityDecision::incompatible_with_reason("port types do not match")
+                }
+            }
+        }
+
+        struct InspectEdgeIdRouter {
+            saw_none: Cell<usize>,
+            saw_some: Cell<usize>,
+        }
+
+        impl EdgeRouter for InspectEdgeIdRouter {
+            fn route(&self, edge: Option<crate::ids::EdgeId>, cx: &RouteContext) -> RoutedEdge {
+                if edge.is_some() {
+                    self.saw_some.set(self.saw_some.get() + 1);
+                } else {
+                    self.saw_none.set(self.saw_none.get() + 1);
+                }
+                OrthogonalEdgeRouter::default().route(edge, cx)
+            }
+        }
+
+        let mut doc = GraphDoc::<(), &'static str, ()>::new();
+        let src = doc.add_node(NodeData { meta: () });
+        let dst = doc.add_node(NodeData { meta: () });
+        let out_float = doc.add_port(src, PortDirection::Output, "f32").unwrap();
+        let out_img = doc.add_port(src, PortDirection::Output, "image").unwrap();
+        let in_float = doc.add_port(dst, PortDirection::Input, "f32").unwrap();
+        let existing = doc.add_edge(out_float, in_float, ()).unwrap();
+
+        let mut projection = GraphProjection::<(), (), ()>::new();
+        projection.set_node_view(
+            src,
+            NodeView::new(Point::new(0.0, 0.0), Size::new(80.0, 90.0), ()),
+        );
+        projection.set_node_view(
+            dst,
+            NodeView::new(Point::new(200.0, 0.0), Size::new(80.0, 90.0), ()),
+        );
+
+        let mut session = GraphSession::new(Rect::new(0.0, 0.0, 400.0, 200.0));
+        let mut computed = GraphComputed::new();
+        let mut invalidation = GraphInvalidation::new();
+        let router = InspectEdgeIdRouter {
+            saw_none: Cell::new(0),
+            saw_some: Cell::new(0),
+        };
+
+        // Start CreateEdge from an INPUT port and hover an incompatible OUTPUT port.
+        session.set_interaction(crate::session::InteractionState::CreateEdge {
+            from: in_float,
+            pointer: Point::new(80.0, 60.0),
+        });
+        session.set_hover(Some(HitTarget::Port(out_img)));
+
+        assert!(computed.rebuild_with_compatibility(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &TypedWithReason,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(router.saw_some.get(), 1, "durable edge passes Some(edge)");
+        assert_eq!(router.saw_none.get(), 1, "preview edge passes None");
+
+        let preview = computed.preview().expect("preview should exist");
+        assert_eq!(
+            preview.target,
+            EdgePreviewTarget::Port {
+                port: out_img,
+                compatible: false,
+            }
+        );
+        assert_eq!(
+            preview.compatibility_reason(),
+            Some("port types do not match")
+        );
+        assert_eq!(
+            preview.resolved_endpoints(&doc),
+            Some((out_img, in_float)),
+            "endpoints resolve in canonical (output, input) order"
+        );
+        assert_eq!(
+            preview.route.points.first().copied(),
+            computed.port_anchor(out_img),
+            "preview route starts at output anchor even when dragging from input"
+        );
+        assert_eq!(
+            preview.route.points.last().copied(),
+            computed.port_anchor(in_float),
+            "preview route ends at input anchor"
+        );
+
+        // Hovering compatible output port reports Compatible with no rejection reason.
+        session.set_hover(Some(HitTarget::Port(out_float)));
+        assert!(computed.rebuild_with_compatibility(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &TypedWithReason,
+            &mut NoopGraphDeriveObserver,
+        ));
+        let preview = computed.preview().expect("preview should exist");
+        assert_eq!(
+            preview.target,
+            EdgePreviewTarget::Port {
+                port: out_float,
+                compatible: true,
+            }
+        );
+        assert_eq!(
+            preview.compatibility_decision(),
+            Some(&CompatibilityDecision::Compatible)
+        );
+        assert_eq!(preview.compatibility_reason(), None);
+        assert_eq!(
+            preview.resolved_endpoints(&doc),
+            Some((out_float, in_float))
+        );
+
+        // Built-in SingleInputConnections surfaces its rejection reason on occupied input.
+        invalidation.mark_session();
+        assert!(computed.rebuild_with_compatibility(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &router,
+            &crate::SingleInputConnections,
+            &mut NoopGraphDeriveObserver,
+        ));
+        let preview = computed.preview().expect("preview should exist");
+        assert_eq!(
+            preview.compatibility_reason(),
+            Some("connection already exists")
+        );
+        assert!(computed.edge_route(existing).is_some());
+
+        // Host can route an ephemeral overlay edge without mutating GraphDoc.
+        let before_edges = doc.edge_count();
+        let overlay = computed
+            .route_ephemeral_edge(out_img, in_float, &router)
+            .expect("both anchors exist");
+        assert_eq!(doc.edge_count(), before_edges);
+        assert_eq!(
+            overlay.points.first().copied(),
+            computed.port_anchor(out_img)
+        );
+        assert_eq!(
+            overlay.points.last().copied(),
+            computed.port_anchor(in_float)
+        );
+    }
+
+    #[test]
+    fn reordering_ports_updates_anchors_and_reroutes_incident_edges_incrementally() {
+        let mut doc = GraphDoc::<(), &'static str, ()>::new();
+        let left = doc.add_node(NodeData { meta: () });
+        let right = doc.add_node(NodeData { meta: () });
+        let p_a = doc.add_port(left, PortDirection::Output, "a").unwrap();
+        let p_b = doc.add_port(left, PortDirection::Output, "b").unwrap();
+        let r_in = doc.add_port(right, PortDirection::Input, "in").unwrap();
+        let edge = doc.add_edge(p_a, r_in, ()).unwrap();
+
+        let mut projection = GraphProjection::<(), (), ()>::new();
+        projection.set_node_view(
+            left,
+            NodeView::new(Point::new(0.0, 0.0), Size::new(80.0, 90.0), ()),
+        );
+        projection.set_node_view(
+            right,
+            NodeView::new(Point::new(180.0, 0.0), Size::new(80.0, 90.0), ()),
+        );
+
+        let session = GraphSession::new(Rect::new(0.0, 0.0, 400.0, 200.0));
+        let mut computed = GraphComputed::new();
+        let mut invalidation = GraphInvalidation::new();
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &StraightEdgeRouter,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(computed.port_anchor(p_a), Some(Point::new(80.0, 30.0)));
+        assert_eq!(computed.port_anchor(p_b), Some(Point::new(80.0, 60.0)));
+
+        assert!(doc.reorder_ports(left, &[p_b, p_a]));
+        assert!(computed.rebuild(
+            &doc,
+            &projection,
+            &session,
+            &mut invalidation,
+            &StraightEdgeRouter,
+            &mut NoopGraphDeriveObserver,
+        ));
+        assert_eq!(computed.port_anchor(p_b), Some(Point::new(80.0, 30.0)));
+        assert_eq!(computed.port_anchor(p_a), Some(Point::new(80.0, 60.0)));
+        assert_eq!(
+            computed.edge_route(edge).unwrap().points[0],
+            Point::new(80.0, 60.0)
+        );
     }
 }

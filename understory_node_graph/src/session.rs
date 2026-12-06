@@ -48,10 +48,12 @@ pub enum InteractionState {
     },
     /// An edge-creation gesture is active.
     ///
-    /// The preview starts at an output port and follows the pointer until the
-    /// host either commits a semantic edge or cancels the gesture.
+    /// The preview may start from either an [`Output`](crate::PortDirection::Output)
+    /// or an [`Input`](crate::PortDirection::Input) port and follows the
+    /// pointer until the host either commits a semantic edge or cancels the
+    /// gesture.
     CreateEdge {
-        /// Source/output port.
+        /// Starting port (either output or input).
         from: PortId,
         /// Pointer point in view space.
         pointer: Point,

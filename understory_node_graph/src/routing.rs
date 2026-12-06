@@ -78,9 +78,11 @@ impl RoutedEdge {
 pub trait EdgeRouter {
     /// Routes one edge from the provided anchors.
     ///
-    /// The `edge` id is provided so routers can consult host-side route hints
-    /// keyed by edge id.
-    fn route(&self, edge: EdgeId, cx: &RouteContext) -> RoutedEdge;
+    /// Durable document edges pass `Some(edge)` so routers can consult
+    /// host-side route hints keyed by edge id. Ephemeral routes — such as
+    /// edge-creation previews or host-routed overlay edges (provisional links,
+    /// dynamic dependencies, or provenance paths) — pass `None`.
+    fn route(&self, edge: Option<EdgeId>, cx: &RouteContext) -> RoutedEdge;
 }
 
 /// Straight-line router used by the default examples and tests.
@@ -91,7 +93,7 @@ pub trait EdgeRouter {
 pub struct StraightEdgeRouter;
 
 impl EdgeRouter for StraightEdgeRouter {
-    fn route(&self, _edge: EdgeId, cx: &RouteContext) -> RoutedEdge {
+    fn route(&self, _edge: Option<EdgeId>, cx: &RouteContext) -> RoutedEdge {
         RoutedEdge::from_points(alloc::vec![cx.output_anchor, cx.input_anchor])
     }
 }
@@ -117,7 +119,7 @@ impl Default for OrthogonalEdgeRouter {
 }
 
 impl EdgeRouter for OrthogonalEdgeRouter {
-    fn route(&self, _edge: EdgeId, cx: &RouteContext) -> RoutedEdge {
+    fn route(&self, _edge: Option<EdgeId>, cx: &RouteContext) -> RoutedEdge {
         let output = cx.output_anchor;
         let input = cx.input_anchor;
 
@@ -152,7 +154,7 @@ mod tests {
     #[test]
     fn straight_router_returns_two_points() {
         let route = StraightEdgeRouter.route(
-            EdgeId::from_parts(0, 0),
+            Some(EdgeId::from_parts(0, 0)),
             &RouteContext {
                 output_anchor: Point::new(10.0, 20.0),
                 input_anchor: Point::new(80.0, 48.0),
@@ -168,7 +170,7 @@ mod tests {
     #[test]
     fn orthogonal_router_inserts_bends() {
         let route = OrthogonalEdgeRouter::default().route(
-            EdgeId::from_parts(0, 0),
+            None,
             &RouteContext {
                 output_anchor: Point::new(20.0, 30.0),
                 input_anchor: Point::new(140.0, 90.0),
