@@ -63,8 +63,9 @@
 //! ```rust
 //! use kurbo::{Point, Rect, Size};
 //! use understory_node_graph::{
-//!     GraphComputed, GraphDoc, GraphInvalidation, GraphProjection, GraphSession, NodeData,
+//!     GraphComputed, GraphDoc, GraphInvalidation, GraphProjection, GraphSession, HitTarget, NodeData,
 //!     NodeView, NoopGraphDeriveObserver, PortDirection, StraightEdgeRouter,
+//!     ViewHitTestOptions,
 //! };
 //!
 //! let mut doc = GraphDoc::<&'static str, &'static str, ()>::new();
@@ -95,6 +96,18 @@
 //! ));
 //! assert_eq!(computed.visible_nodes(), &[node]);
 //! assert!(computed.hit_test_world(&doc, &projection, Point::new(110.0, 90.0)).is_some());
+//!
+//! // Use view-space tolerances for ports and wires drawn at fixed screen size.
+//! assert_eq!(
+//!     computed.hit_test_view_with_options(
+//!         &doc,
+//!         &projection,
+//!         &session,
+//!         Point::new(105.0, 128.0),
+//!         ViewHitTestOptions::default(),
+//!     ),
+//!     Some(HitTarget::Port(input)),
+//! );
 //! ```
 //!
 //! ## Intentional v0 limits
@@ -140,7 +153,7 @@ pub use compatibility::{
     AllowAllPortConnections, CompatibilityDecision, ConnectionContext, PortCompatibility,
     RejectDuplicateConnections, SingleInputConnections,
 };
-pub use computed::{EdgePreview, EdgePreviewTarget, GraphComputed};
+pub use computed::{EdgePreview, EdgePreviewTarget, GraphComputed, ViewHitTestOptions};
 pub use element::HitTarget;
 pub use graph::{ConnectError, EdgeData, GraphDoc, NodeData, PortData, PortDirection};
 pub use ids::{EdgeId, GraphElementId, NodeId, PortId};
