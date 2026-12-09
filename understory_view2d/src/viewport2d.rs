@@ -413,6 +413,21 @@ impl Viewport2D {
         nice_grid_spacing(self.world_units_per_pixel_x(), base)
     }
 
+    /// Captures the current coordinate transforms and visible world rectangle.
+    ///
+    /// Compare the transforms to detect changes to coordinate conversion and
+    /// compare the visible world rectangle to detect changes to culling. For
+    /// example, moving the view within a window can change its transforms
+    /// while leaving the same world region visible.
+    #[must_use]
+    pub fn snapshot(&self) -> Viewport2DSnapshot {
+        Viewport2DSnapshot {
+            world_to_view: self.world_to_view,
+            view_to_world: self.view_to_world,
+            visible_world_rect: self.visible_world_rect(),
+        }
+    }
+
     /// Snapshot of the current viewport state for debugging and inspection.
     #[must_use]
     pub fn debug_info(&self) -> Viewport2DDebugInfo {
@@ -485,6 +500,21 @@ impl Viewport2D {
     }
 }
 
+/// The effective mapping and visible world region of a [`Viewport2D`].
+///
+/// Snapshots compare the current results of the viewport, including across
+/// different viewport instances. Configuration such as zoom limits affects a
+/// snapshot only when it changes the transforms or visible region.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport2DSnapshot {
+    /// Transforms world positions into view positions.
+    pub world_to_view: Affine,
+    /// Transforms view positions into world positions.
+    pub view_to_world: Affine,
+    /// World-space rectangle visible through the view.
+    pub visible_world_rect: Rect,
+}
+
 /// Debug snapshot of a [`Viewport2D`] state.
 #[derive(Clone, Copy, Debug)]
 pub struct Viewport2DDebugInfo {
@@ -541,6 +571,34 @@ mod tests {
             vp.world_to_view_point(world_start + world_delta) - vp.world_to_view_point(world_start),
             view_delta,
         );
+    }
+
+    #[test]
+    fn snapshot_distinguishes_mapping_from_visible_region_changes() {
+        let mut vp = Viewport2D::new(Rect::new(0.0, 0.0, 400.0, 240.0));
+        vp.set_zoom(2.0);
+        vp.pan_by_view(Vec2::new(10.0, -20.0));
+        let original = vp.snapshot();
+
+        vp.set_fit_mode(FitMode::AlignMin);
+        vp.set_zoom_limits(0.5, 4.0);
+        assert_eq!(vp.snapshot(), original);
+
+        vp.set_view_rect(Rect::new(100.0, 50.0, 500.0, 290.0));
+        let moved = vp.snapshot();
+        assert_ne!(moved.world_to_view, original.world_to_view);
+        assert_ne!(moved.view_to_world, original.view_to_world);
+        assert_eq!(moved.visible_world_rect, original.visible_world_rect);
+        let world_point = Point::new(14.0, -3.0);
+        let view_point = moved.world_to_view * world_point;
+        assert_eq!(view_point, vp.world_to_view_point(world_point));
+        assert_eq!(moved.view_to_world * view_point, world_point);
+
+        vp.set_view_rect(Rect::new(100.0, 50.0, 600.0, 390.0));
+        let resized = vp.snapshot();
+        assert_eq!(resized.world_to_view, moved.world_to_view);
+        assert_eq!(resized.view_to_world, moved.view_to_world);
+        assert_ne!(resized.visible_world_rect, moved.visible_world_rect);
     }
 
     #[test]

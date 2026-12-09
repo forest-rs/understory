@@ -141,6 +141,11 @@ let visible_items: Vec<Rect> = world_items
 assert!(!visible_items.is_empty());
 ```
 
+Retained views can use [`Viewport2D::snapshot`] to compare the mapping and
+visible world rectangle independently. If a view moves within a window
+without changing the region it shows, screen positions need updating and
+the current culling results still apply.
+
 <!-- cargo-rdme end -->
 
 [`f64::MIN_POSITIVE`]: https://doc.rust-lang.org/core/primitive.f64.html#associatedconstant.MIN_POSITIVE
