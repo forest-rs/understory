@@ -104,6 +104,21 @@ let device_x = 400.0;
 let world_t = view.view_to_world_x(device_x);
 ```
 
+## Framing a selection
+
+Use view-space insets to leave a margin around the selection and reserve
+room for an inspector at the right edge of the view.
+
+```rust
+use kurbo::{Insets, Rect};
+use understory_view2d::Viewport2D;
+
+let mut view = Viewport2D::new(Rect::new(0.0, 0.0, 800.0, 600.0));
+let selection = Rect::new(-10.0, -10.0, 10.0, 10.0);
+view.fit_rect_with_insets(selection, Insets::new(24.0, 24.0, 240.0, 24.0));
+assert_eq!(view.world_to_view_rect(selection).center().x, 292.0);
+```
+
 ## Design notes
 
 - Cameras are axis-aligned with a **uniform** zoom factor.
