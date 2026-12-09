@@ -1,7 +1,7 @@
 // Copyright 2025 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use kurbo::{Affine, Point, Rect, Vec2};
+use kurbo::{Affine, Insets, Point, Rect, Vec2};
 
 use crate::modes::{ClampMode, FitMode};
 use crate::validation::{
@@ -253,31 +253,42 @@ impl Viewport2D {
     ///
     /// Non-finite or empty rectangles are ignored.
     pub fn fit_rect(&mut self, rect: Rect) {
-        if !world_rect_is_valid(rect) {
+        self.fit_rect_with_insets(rect, Insets::ZERO);
+    }
+
+    /// Fits a world-space rectangle inside the view with margins in view units.
+    ///
+    /// The aspect ratio is preserved. [`FitMode`] positions the result within
+    /// the inset view rectangle, subject to zoom limits and world clamping.
+    /// The viewport retains its full extent for drawing and hit testing.
+    ///
+    /// Empty or non-finite world rectangles, negative or non-finite insets,
+    /// and insets that leave no usable view area are ignored.
+    pub fn fit_rect_with_insets(&mut self, rect: Rect, insets: Insets) {
+        if !world_rect_is_valid(rect) || !insets.is_finite() || !insets.are_nonnegative() {
             return;
         }
-        let view_size = self.view_rect.size();
-        if view_size.width <= 0.0 || view_size.height <= 0.0 {
+        let fit_view = self.view_rect - insets;
+        if !world_rect_is_valid(fit_view) {
             return;
         }
+        let view_size = fit_view.size();
 
         let sx = view_size.width / rect.width().max(f64::MIN_POSITIVE);
         let sy = view_size.height / rect.height().max(f64::MIN_POSITIVE);
         let target_zoom = sx.min(sy);
 
-        // Choose pan based on fit mode so that either the content is centered
-        // or its minimum corner aligns with the view origin.
         let zoom = target_zoom.clamp(self.min_zoom, self.max_zoom);
         let view_origin = self.view_rect.origin().to_vec2();
         let pan = match self.fit_mode {
             FitMode::Center => {
-                let view_center = self.view_rect.center().to_vec2();
+                let view_center = fit_view.center().to_vec2();
                 let world_center = rect.center().to_vec2();
                 view_center - view_origin - world_center * zoom
             }
             FitMode::AlignMin => {
                 let world_min = rect.origin().to_vec2();
-                -world_min * zoom
+                fit_view.origin().to_vec2() - view_origin - world_min * zoom
             }
         };
         if !vec2_is_finite(pan) {
@@ -540,7 +551,7 @@ pub struct Viewport2DDebugInfo {
 
 #[cfg(test)]
 mod tests {
-    use kurbo::{Point, Rect, Vec2};
+    use kurbo::{Insets, Point, Rect, Vec2};
 
     use super::{ClampMode, FitMode, Viewport2D};
 
@@ -632,6 +643,48 @@ mod tests {
         assert!(visible.max_x() >= world_bounds.max_x() - 1e-9);
         assert!(visible.min_y() <= world_bounds.min_y() + 1e-9);
         assert!(visible.max_y() >= world_bounds.max_y() - 1e-9);
+    }
+
+    #[test]
+    fn fit_with_insets_positions_content_inside_an_offset_view() {
+        let view_rect = Rect::new(100.0, 200.0, 500.0, 500.0);
+        let mut vp = Viewport2D::new(view_rect);
+        let selection = Rect::new(10.0, 20.0, 110.0, 120.0);
+        let margins = Insets::new(40.0, 20.0, 100.0, 80.0);
+
+        vp.fit_rect_with_insets(selection, margins);
+        assert_eq!(vp.zoom(), 2.0);
+        assert_eq!(
+            vp.world_to_view_rect(selection),
+            Rect::new(170.0, 220.0, 370.0, 420.0),
+        );
+
+        vp.set_fit_mode(FitMode::AlignMin);
+        vp.fit_rect_with_insets(selection, margins);
+        assert_eq!(
+            vp.world_to_view_rect(selection),
+            Rect::new(140.0, 220.0, 340.0, 420.0),
+        );
+        assert_eq!(vp.view_rect(), view_rect);
+    }
+
+    #[test]
+    fn unusable_fit_insets_leave_the_camera_unchanged() {
+        let mut vp = Viewport2D::new(Rect::new(0.0, 0.0, 400.0, 300.0));
+        vp.pan_by_view(Vec2::new(12.0, 18.0));
+        let before = vp.snapshot();
+        let selection = Rect::new(10.0, 20.0, 110.0, 120.0);
+
+        for margins in [
+            Insets::uniform(-1.0),
+            Insets::uniform(f64::NAN),
+            Insets::uniform(f64::INFINITY),
+            Insets::new(200.0, 0.0, 200.0, 0.0),
+            Insets::uniform(300.0),
+        ] {
+            vp.fit_rect_with_insets(selection, margins);
+            assert_eq!(vp.snapshot(), before);
+        }
     }
 
     #[test]
