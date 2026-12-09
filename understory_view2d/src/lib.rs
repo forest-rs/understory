@@ -124,6 +124,11 @@
 //! assert!(!visible_items.is_empty());
 //! ```
 //!
+//! Retained views can use [`Viewport2D::snapshot`] to compare the mapping and
+//! visible world rectangle independently. If a view moves within a window
+//! without changing the region it shows, screen positions need updating and
+//! the current culling results still apply.
+//!
 
 #![no_std]
 
@@ -134,4 +139,4 @@ mod viewport2d;
 
 pub use modes::{ClampMode, FitMode};
 pub use viewport1d::{Viewport1D, Viewport1DDebugInfo};
-pub use viewport2d::{Viewport2D, Viewport2DDebugInfo};
+pub use viewport2d::{Viewport2D, Viewport2DDebugInfo, Viewport2DSnapshot};
