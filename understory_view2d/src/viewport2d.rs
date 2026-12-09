@@ -321,6 +321,22 @@ impl Viewport2D {
         self.view_to_world * pt
     }
 
+    /// Converts a world-space displacement into view units using the current zoom.
+    ///
+    /// The viewport origin and pan affect positions. Displacements use only scale.
+    #[must_use]
+    pub fn world_to_view_vec(&self, delta: Vec2) -> Vec2 {
+        delta * self.zoom
+    }
+
+    /// Converts a view-space displacement into world units using the current zoom.
+    ///
+    /// Use this for pointer deltas when dragging an object stored in world space.
+    #[must_use]
+    pub fn view_to_world_vec(&self, delta: Vec2) -> Vec2 {
+        delta * self.world_units_per_pixel()
+    }
+
     /// Converts a world-space rectangle into view/device coordinates.
     #[must_use]
     pub fn world_to_view_rect(&self, rect: Rect) -> Rect {
@@ -494,7 +510,7 @@ pub struct Viewport2DDebugInfo {
 
 #[cfg(test)]
 mod tests {
-    use kurbo::{Point, Rect};
+    use kurbo::{Point, Rect, Vec2};
 
     use super::{ClampMode, FitMode, Viewport2D};
 
@@ -508,6 +524,23 @@ mod tests {
         let world_back = vp.view_to_world_point(view_pt);
         assert!((world_back.x - world_pt.x).abs() < 1e-9);
         assert!((world_back.y - world_pt.y).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vector_conversion_scales_without_translation() {
+        let mut vp = Viewport2D::new(Rect::new(100.0, 200.0, 900.0, 800.0));
+        vp.set_zoom(4.0);
+        vp.pan_by_view(Vec2::new(-30.0, 60.0));
+
+        let world_delta = Vec2::new(3.0, -2.0);
+        let view_delta = Vec2::new(12.0, -8.0);
+        assert_eq!(vp.world_to_view_vec(world_delta), view_delta);
+        assert_eq!(vp.view_to_world_vec(view_delta), world_delta);
+        let world_start = Point::new(-20.0, 10.0);
+        assert_eq!(
+            vp.world_to_view_point(world_start + world_delta) - vp.world_to_view_point(world_start),
+            view_delta,
+        );
     }
 
     #[test]
