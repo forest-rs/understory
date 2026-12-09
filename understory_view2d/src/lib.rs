@@ -48,7 +48,7 @@
 //! ## Minimal 2D example
 //!
 //! ```rust
-//! use kurbo::{Point, Rect};
+//! use kurbo::{Point, Rect, Vec2};
 //! use understory_view2d::Viewport2D;
 //!
 //! // Device/view rect: 800x600 window.
@@ -62,6 +62,11 @@
 //! // Convert a device-space point into world space (for hit testing, etc.).
 //! let device_pt = Point::new(400.0, 300.0);
 //! let world_pt = view.view_to_world_point(device_pt);
+//!
+//! // Convert a pointer drag before moving an object stored in world space.
+//! let device_delta = Vec2::new(40.0, -20.0);
+//! let world_delta = view.view_to_world_vec(device_delta);
+//! assert!((view.world_to_view_vec(world_delta) - device_delta).hypot() < 1e-9);
 //! ```
 //!
 //! ## Minimal 1D example (timeline/axis)
