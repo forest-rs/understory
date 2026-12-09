@@ -24,6 +24,28 @@ const DEFAULT_PORT_HIT_RADIUS: f64 = 8.0;
 const DEFAULT_EDGE_HIT_TOLERANCE: f64 = 6.0;
 const DEFAULT_TARGETED_REBUILD_LIMIT: usize = 128;
 
+/// Picking tolerances in the same view units as the pointer position.
+///
+/// Use this with [`GraphComputed::hit_test_view_with_options`] when ports and
+/// wires should keep a consistent hit area across zoom levels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewHitTestOptions {
+    /// Radius around every pickable port, in view units.
+    pub port_radius: f64,
+    /// Maximum distance from an edge route, in view units.
+    pub edge_tolerance: f64,
+}
+
+impl Default for ViewHitTestOptions {
+    /// Uses a port radius of 8 and an edge tolerance of 6 view units.
+    fn default() -> Self {
+        Self {
+            port_radius: DEFAULT_PORT_HIT_RADIUS,
+            edge_tolerance: DEFAULT_EDGE_HIT_TOLERANCE,
+        }
+    }
+}
+
 /// Derived geometry, visibility, and preview state for one graph view.
 ///
 /// `GraphComputed` is intentionally explicit. Hosts call [`GraphComputed::rebuild`]
@@ -737,9 +759,13 @@ impl GraphComputed {
         projection: &GraphProjection<NV, PV, EV>,
         world_point: Point,
     ) -> Option<HitTarget> {
-        self.hit_test_port(doc, projection, world_point)
-            .or_else(|| self.hit_test_node(projection, world_point))
-            .or_else(|| self.hit_test_edge(projection, world_point))
+        self.hit_test_with_radii_squared(
+            doc,
+            projection,
+            world_point,
+            None,
+            DEFAULT_EDGE_HIT_TOLERANCE * DEFAULT_EDGE_HIT_TOLERANCE,
+        )
     }
 
     /// Returns the topmost hit target at `view_point`, if any.
@@ -756,6 +782,62 @@ impl GraphComputed {
     ) -> Option<HitTarget> {
         let world_point = session.viewport().view_to_world_point(view_point);
         self.hit_test_world(doc, projection, world_point)
+    }
+
+    /// Picks at `view_point` with distances measured in view units.
+    ///
+    /// Uses the supplied uniform port radius and edge tolerance with the same
+    /// hit precedence as [`GraphComputed::hit_test_world`]. Node body hits use
+    /// the projected bounds. Use [`GraphComputed::hit_test_view`] to pick with
+    /// per-port radii from the projection in world units.
+    ///
+    /// Returns `None` for non-finite coordinates, negative tolerances, or
+    /// tolerances that cannot be represented as finite squared distances in
+    /// world space.
+    #[must_use]
+    pub fn hit_test_view_with_options<N, P, E, NV, PV, EV>(
+        &self,
+        doc: &GraphDoc<N, P, E>,
+        projection: &GraphProjection<NV, PV, EV>,
+        session: &GraphSession,
+        view_point: Point,
+        options: ViewHitTestOptions,
+    ) -> Option<HitTarget> {
+        if options.port_radius < 0.0 || options.edge_tolerance < 0.0 {
+            return None;
+        }
+        let viewport = session.viewport();
+        let world_point = viewport.view_to_world_point(view_point);
+        let world_radii =
+            viewport.view_to_world_vec(Vec2::new(options.port_radius, options.edge_tolerance));
+        let port_radius_squared = world_radii.x * world_radii.x;
+        let edge_tolerance_squared = world_radii.y * world_radii.y;
+        if !world_point.is_finite()
+            || !port_radius_squared.is_finite()
+            || !edge_tolerance_squared.is_finite()
+        {
+            return None;
+        }
+        self.hit_test_with_radii_squared(
+            doc,
+            projection,
+            world_point,
+            Some(port_radius_squared),
+            edge_tolerance_squared,
+        )
+    }
+
+    fn hit_test_with_radii_squared<N, P, E, NV, PV, EV>(
+        &self,
+        doc: &GraphDoc<N, P, E>,
+        projection: &GraphProjection<NV, PV, EV>,
+        world_point: Point,
+        port_radius_squared: Option<f64>,
+        edge_tolerance_squared: f64,
+    ) -> Option<HitTarget> {
+        self.hit_test_port(doc, projection, world_point, port_radius_squared)
+            .or_else(|| self.hit_test_node(projection, world_point))
+            .or_else(|| self.hit_test_edge(projection, world_point, edge_tolerance_squared))
     }
 
     fn rebuild_node_bounds<N, P, E, NV, PV, EV>(
@@ -1039,6 +1121,7 @@ impl GraphComputed {
         doc: &GraphDoc<N, P, E>,
         projection: &GraphProjection<NV, PV, EV>,
         world_point: Point,
+        port_radius_squared: Option<f64>,
     ) -> Option<HitTarget> {
         let mut best: Option<(PortId, f64)> = None;
 
@@ -1050,11 +1133,14 @@ impl GraphComputed {
             {
                 continue;
             }
-            let hit_radius = projection
-                .port_view(*port)
-                .map_or(DEFAULT_PORT_HIT_RADIUS, |view| view.hit_radius);
+            let radius_squared = port_radius_squared.unwrap_or_else(|| {
+                let radius = projection
+                    .port_view(*port)
+                    .map_or(DEFAULT_PORT_HIT_RADIUS, |view| view.hit_radius);
+                radius * radius
+            });
             let distance_sq = distance_sq(world_point, *anchor);
-            if distance_sq > hit_radius * hit_radius {
+            if distance_sq > radius_squared {
                 continue;
             }
 
@@ -1099,12 +1185,13 @@ impl GraphComputed {
         &self,
         projection: &GraphProjection<NV, PV, EV>,
         world_point: Point,
+        edge_tolerance_squared: f64,
     ) -> Option<HitTarget> {
         let mut best: Option<(EdgeId, i32, f64)> = None;
 
         for (edge, route) in &self.edge_routes {
             let distance_sq = polyline_distance_sq(world_point, &route.points);
-            if distance_sq > DEFAULT_EDGE_HIT_TOLERANCE * DEFAULT_EDGE_HIT_TOLERANCE {
+            if distance_sq > edge_tolerance_squared {
                 continue;
             }
 
@@ -1375,7 +1462,7 @@ mod tests {
 
     use kurbo::{Point, Rect, Size, Vec2};
 
-    use super::{EdgePreviewTarget, GraphComputed};
+    use super::{EdgePreviewTarget, GraphComputed, ViewHitTestOptions};
     use crate::compatibility::{ConnectionContext, PortCompatibility};
     use crate::element::HitTarget;
     use crate::graph::{GraphDoc, NodeData, PortDirection};
@@ -1852,6 +1939,71 @@ mod tests {
         observer.0.clear();
         assert!(!rebuild(&mut computed, &doc, &mut observer));
         assert!(observer.0.is_empty());
+    }
+
+    #[test]
+    fn view_hit_testing_keeps_port_and_edge_tolerances_at_each_zoom() {
+        let mut doc = GraphDoc::<(), (), ()>::new();
+        let source = doc.add_node(NodeData { meta: () });
+        let sink = doc.add_node(NodeData { meta: () });
+        let output = doc.add_port(source, PortDirection::Output, ()).unwrap();
+        let input = doc.add_port(sink, PortDirection::Input, ()).unwrap();
+        let edge = doc.add_edge(output, input, ()).unwrap();
+
+        let mut projection = GraphProjection::<(), (), ()>::new();
+        for (node, x) in [(source, 0.0), (sink, 160.0)] {
+            projection.set_node_view(
+                node,
+                NodeView::new(Point::new(x, 0.0), Size::new(40.0, 40.0), ()),
+            );
+        }
+        let mut session = GraphSession::new(Rect::new(10.0, 20.0, 810.0, 620.0));
+        let mut computed = GraphComputed::new();
+        let mut invalidation = GraphInvalidation::new();
+        let options = ViewHitTestOptions {
+            port_radius: 7.0,
+            edge_tolerance: 4.0,
+        };
+        for zoom in [0.25, 4.0] {
+            session.update_viewport(|viewport| viewport.set_zoom(zoom));
+            computed.rebuild(
+                &doc,
+                &projection,
+                &session,
+                &mut invalidation,
+                &StraightEdgeRouter,
+                &mut NoopGraphDeriveObserver,
+            );
+            let pick = |point| {
+                computed.hit_test_view_with_options(&doc, &projection, &session, point, options)
+            };
+            let port_view = session
+                .viewport()
+                .world_to_view_point(Point::new(40.0, 20.0));
+            let edge_view = session
+                .viewport()
+                .world_to_view_point(Point::new(100.0, 20.0));
+
+            assert_eq!(
+                pick(port_view + Vec2::new(0.0, 6.0)),
+                Some(HitTarget::Port(output))
+            );
+            assert_eq!(pick(port_view + Vec2::new(0.0, 8.0)), None);
+            assert_eq!(
+                pick(edge_view + Vec2::new(0.0, 3.0)),
+                Some(HitTarget::Edge(edge))
+            );
+            assert_eq!(pick(edge_view + Vec2::new(0.0, 5.0)), None);
+            assert_eq!(
+                computed.hit_test_view(
+                    &doc,
+                    &projection,
+                    &session,
+                    port_view + Vec2::new(0.0, 8.0),
+                ),
+                (zoom > 1.0).then_some(HitTarget::Port(output)),
+            );
+        }
     }
 
     #[test]
