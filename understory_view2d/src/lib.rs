@@ -39,6 +39,8 @@
 //! - Zoom values must be finite and at least [`f64::MIN_POSITIVE`]. Zoom limit
 //!   ranges are normalized, and invalid zoom inputs are ignored.
 //! - Non-finite pan deltas, zoom anchors, and center targets are ignored.
+//! - Camera changes that would produce non-finite transforms or a
+//!   non-finite visible world extent leave the previous camera in place.
 //!
 //! The crate itself is `#![no_std]`. The default `std` feature forwards to
 //! Kurbo for ordinary examples, tests, and documentation builds; `no_std`

@@ -2,6 +2,7 @@
 name = "understory_view2d"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "2D view and viewport primitives for Understory: pan/zoom, coordinate conversion, and view fitting."
