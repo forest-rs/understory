@@ -13,6 +13,12 @@ You can find its changes [documented below](#010-2026-05-17).
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve finite camera mappings across extreme zoom, pan, and resize requests.
+  Reject updates whose transforms or visible world extents cannot be represented.
+- Declare the workspace MSRV in the crate manifest.
+
 ## [0.1.0][] (2026-05-17)
 
 This release has an [MSRV][] of 1.88.

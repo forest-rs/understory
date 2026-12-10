@@ -46,7 +46,8 @@ impl Viewport2D {
         } else {
             Rect::new(0.0, 0.0, 0.0, 0.0)
         };
-        let mut vp = Self {
+        let origin = view_rect.origin().to_vec2();
+        Self {
             view_rect,
             world_bounds: None,
             zoom: 1.0,
@@ -55,11 +56,9 @@ impl Viewport2D {
             max_zoom: 1e3,
             clamp_mode: ClampMode::default(),
             fit_mode: FitMode::default(),
-            world_to_view: Affine::IDENTITY,
-            view_to_world: Affine::IDENTITY,
-        };
-        vp.rebuild_transforms();
-        vp
+            world_to_view: Affine::translate(origin),
+            view_to_world: Affine::translate(-origin),
+        }
     }
 
     /// Returns the current view rectangle in device coordinates.
@@ -70,19 +69,16 @@ impl Viewport2D {
 
     /// Sets the view rectangle in device coordinates.
     ///
-    /// This does not change zoom or pan, but it may affect the visible world
-    /// region. Transforms are rebuilt to account for the new rect. Non-finite
-    /// or negative-size rects are ignored.
+    /// Zoom is preserved and world bounds may adjust the pan. Invalid
+    /// rectangles and changes that produce an unrepresentable mapping are
+    /// ignored.
     pub fn set_view_rect(&mut self, rect: Rect) {
         if !view_rect_is_valid(rect) {
             return;
         }
-        if self.view_rect == rect {
-            return;
+        if self.view_rect != rect && self.update_mapping(rect, self.zoom, self.pan) {
+            self.clamp_to_bounds();
         }
-        self.view_rect = rect;
-        self.rebuild_transforms();
-        self.clamp_to_bounds();
     }
 
     /// Sets optional world bounds used for clamping and view fitting.
@@ -136,13 +132,20 @@ impl Viewport2D {
     ///
     /// The provided range is normalized so that `min_zoom <= max_zoom`. The
     /// current zoom is clamped into the new range. Non-finite, zero, negative,
-    /// or subnormal limits are ignored.
+    /// or subnormal limits are ignored. Limits that require an
+    /// unrepresentable mapping leave the previous limits and zoom in place.
     pub fn set_zoom_limits(&mut self, min_zoom: f64, max_zoom: f64) {
         let (min_zoom, max_zoom) =
             normalize_zoom_limits(min_zoom, max_zoom, self.min_zoom, self.max_zoom);
+        let zoom = self.zoom.clamp(min_zoom, max_zoom);
+        if zoom != self.zoom {
+            if !self.update_mapping(self.view_rect, zoom, self.pan) {
+                return;
+            }
+            self.clamp_to_bounds();
+        }
         self.min_zoom = min_zoom;
         self.max_zoom = max_zoom;
-        self.set_zoom(self.zoom);
     }
 
     /// Sets the clamp mode for panning relative to world bounds.
@@ -178,12 +181,9 @@ impl Viewport2D {
             return;
         };
         let clamped = zoom.clamp(self.min_zoom, self.max_zoom);
-        if (self.zoom - clamped).abs() < f64::EPSILON {
-            return;
+        if self.zoom != clamped && self.update_mapping(self.view_rect, clamped, self.pan) {
+            self.clamp_to_bounds();
         }
-        self.zoom = clamped;
-        self.rebuild_transforms();
-        self.clamp_to_bounds();
     }
 
     /// Pans the view by a delta in view/device space.
@@ -195,12 +195,9 @@ impl Viewport2D {
             return;
         }
         let pan = self.pan + delta;
-        if !vec2_is_finite(pan) {
-            return;
+        if self.update_mapping(self.view_rect, self.zoom, pan) {
+            self.clamp_to_bounds();
         }
-        self.pan = pan;
-        self.rebuild_transforms();
-        self.clamp_to_bounds();
     }
 
     /// Zooms around a given anchor point in view/device coordinates.
@@ -213,7 +210,7 @@ impl Viewport2D {
         }
         let old_zoom = self.zoom;
         let new_zoom = (old_zoom * factor).clamp(self.min_zoom, self.max_zoom);
-        if (new_zoom - old_zoom).abs() < f64::EPSILON {
+        if new_zoom == old_zoom {
             return;
         }
 
@@ -221,23 +218,10 @@ impl Viewport2D {
         if !point_is_finite(old_world) {
             return;
         }
-        let view_origin = self.view_rect.origin().to_vec2();
-        let new_anchor_view = Point::new(
-            view_origin.x + self.pan.x + new_zoom * old_world.x,
-            view_origin.y + self.pan.y + new_zoom * old_world.y,
-        );
-        if !point_is_finite(new_anchor_view) {
-            return;
+        let pan = (anchor_view - self.view_rect.origin()) - old_world.to_vec2() * new_zoom;
+        if self.update_mapping(self.view_rect, new_zoom, pan) {
+            self.clamp_to_bounds();
         }
-        let delta_view = anchor_view - new_anchor_view;
-        let pan = self.pan + delta_view;
-        if !vec2_is_finite(delta_view) || !vec2_is_finite(pan) {
-            return;
-        }
-        self.zoom = new_zoom;
-        self.pan = pan;
-        self.rebuild_transforms();
-        self.clamp_to_bounds();
     }
 
     /// Fits the entire world bounds into the view, preserving aspect ratio.
@@ -291,14 +275,9 @@ impl Viewport2D {
                 fit_view.origin().to_vec2() - view_origin - world_min * zoom
             }
         };
-        if !vec2_is_finite(pan) {
-            return;
+        if self.update_mapping(self.view_rect, zoom, pan) {
+            self.clamp_to_bounds();
         }
-
-        self.zoom = zoom;
-        self.pan = pan;
-        self.rebuild_transforms();
-        self.clamp_to_bounds();
     }
 
     /// Centers the view on the given world-space point.
@@ -351,39 +330,13 @@ impl Viewport2D {
     /// Converts a world-space rectangle into view/device coordinates.
     #[must_use]
     pub fn world_to_view_rect(&self, rect: Rect) -> Rect {
-        // Transform the four corners and take their bounding box. This is
-        // sufficient for the axis-aligned, uniform zoom transform used here.
-        let p0 = rect.origin();
-        let p1 = Point::new(rect.max_x(), rect.y0);
-        let p2 = Point::new(rect.x0, rect.max_y());
-        let p3 = Point::new(rect.max_x(), rect.max_y());
-        let q0 = self.world_to_view * p0;
-        let q1 = self.world_to_view * p1;
-        let q2 = self.world_to_view * p2;
-        let q3 = self.world_to_view * p3;
-        let min_x = q0.x.min(q1.x).min(q2.x).min(q3.x);
-        let min_y = q0.y.min(q1.y).min(q2.y).min(q3.y);
-        let max_x = q0.x.max(q1.x).max(q2.x).max(q3.x);
-        let max_y = q0.y.max(q1.y).max(q2.y).max(q3.y);
-        Rect::new(min_x, min_y, max_x, max_y)
+        self.world_to_view.transform_rect_bbox(rect)
     }
 
     /// Converts a view/device-space rectangle into world coordinates.
     #[must_use]
     pub fn view_to_world_rect(&self, rect: Rect) -> Rect {
-        let p0 = rect.origin();
-        let p1 = Point::new(rect.max_x(), rect.y0);
-        let p2 = Point::new(rect.x0, rect.max_y());
-        let p3 = Point::new(rect.max_x(), rect.max_y());
-        let q0 = self.view_to_world * p0;
-        let q1 = self.view_to_world * p1;
-        let q2 = self.view_to_world * p2;
-        let q3 = self.view_to_world * p3;
-        let min_x = q0.x.min(q1.x).min(q2.x).min(q3.x);
-        let min_y = q0.y.min(q1.y).min(q2.y).min(q3.y);
-        let max_x = q0.x.max(q1.x).max(q2.x).max(q3.x);
-        let max_y = q0.y.max(q1.y).max(q2.y).max(q3.y);
-        Rect::new(min_x, min_y, max_x, max_y)
+        self.view_to_world.transform_rect_bbox(rect)
     }
 
     /// Returns the current world-units-per-pixel ratio at the view center.
@@ -455,12 +408,31 @@ impl Viewport2D {
         }
     }
 
-    fn rebuild_transforms(&mut self) {
-        let view_origin = self.view_rect.origin().to_vec2();
-        let scale = self.zoom;
-        // World -> view: translate by pan, then scale, then translate into view rect.
-        self.world_to_view = Affine::translate(view_origin + self.pan) * Affine::scale(scale);
-        self.view_to_world = self.world_to_view.inverse();
+    fn update_mapping(&mut self, view_rect: Rect, zoom: f64, pan: Vec2) -> bool {
+        let offset = view_rect.origin().to_vec2() + pan;
+        let world_to_view = Affine::new([zoom, 0.0, 0.0, zoom, offset.x, offset.y]);
+        // Inverting uniform scaling directly avoids squaring the zoom.
+        let inverse_zoom = zoom.recip();
+        let view_to_world = Affine::new([
+            inverse_zoom,
+            0.0,
+            0.0,
+            inverse_zoom,
+            -offset.x / zoom,
+            -offset.y / zoom,
+        ]);
+        if !world_to_view.is_finite()
+            || !view_to_world.is_finite()
+            || !view_rect_is_valid(view_to_world.transform_rect_bbox(view_rect))
+        {
+            return false;
+        }
+        self.view_rect = view_rect;
+        self.zoom = zoom;
+        self.pan = pan;
+        self.world_to_view = world_to_view;
+        self.view_to_world = view_to_world;
+        true
     }
 
     fn clamp_to_bounds(&mut self) {
@@ -503,10 +475,7 @@ impl Viewport2D {
             let scale = self.zoom;
             let delta_view = Vec2::new(-dx * scale, -dy * scale);
             let pan = self.pan + delta_view;
-            if vec2_is_finite(delta_view) && vec2_is_finite(pan) {
-                self.pan = pan;
-                self.rebuild_transforms();
-            }
+            self.update_mapping(self.view_rect, self.zoom, pan);
         }
     }
 }
@@ -565,6 +534,41 @@ mod tests {
         let world_back = vp.view_to_world_point(view_pt);
         assert!((world_back.x - world_pt.x).abs() < 1e-9);
         assert!((world_back.y - world_pt.y).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extreme_representable_zooms_keep_an_invertible_mapping() {
+        let mut vp = Viewport2D::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        vp.set_zoom_limits(1e-210, 1e210);
+        let world = Point::new(2.0, 3.0);
+
+        for zoom in [1e-200, 2e-200, 1e200] {
+            vp.set_zoom(zoom);
+            assert_eq!(vp.zoom(), zoom);
+            let view = vp.world_to_view_point(world);
+            assert!((vp.view_to_world_point(view) - world).hypot() < 1e-12);
+            let visible = vp.visible_world_rect();
+            assert!(visible.width().is_finite() && visible.width() > 0.0);
+        }
+    }
+
+    #[test]
+    fn unrepresentable_camera_updates_leave_state_unchanged() {
+        let mut vp = Viewport2D::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let before = vp.snapshot();
+        let limits = vp.zoom_limits();
+
+        vp.set_zoom_limits(1e-307, 1e-307);
+        assert_eq!(vp.zoom_limits(), limits);
+        assert_eq!(vp.snapshot(), before);
+
+        let half_max = f64::MAX * 0.75;
+        vp.pan_by_view(Vec2::new(half_max, 0.0));
+        let panned = vp.snapshot();
+        assert_ne!(panned, before);
+        vp.set_view_rect(Rect::new(half_max, 0.0, half_max, 100.0));
+        assert_eq!(vp.snapshot(), panned);
+        assert_eq!(vp.view_rect(), Rect::new(0.0, 0.0, 100.0, 100.0));
     }
 
     #[test]

@@ -36,24 +36,23 @@ pub(crate) fn vec2_is_finite(vec: Vec2) -> bool {
     vec.x.is_finite() && vec.y.is_finite()
 }
 
-pub(crate) fn rect_is_finite(rect: Rect) -> bool {
-    rect.x0.is_finite() && rect.y0.is_finite() && rect.x1.is_finite() && rect.y1.is_finite()
-}
-
 pub(crate) fn view_rect_is_valid(rect: Rect) -> bool {
-    rect_is_finite(rect) && rect.width() >= 0.0 && rect.height() >= 0.0
+    let width = rect.width();
+    let height = rect.height();
+    rect.is_finite() && width.is_finite() && height.is_finite() && width >= 0.0 && height >= 0.0
 }
 
 pub(crate) fn world_rect_is_valid(rect: Rect) -> bool {
-    rect_is_finite(rect) && rect.width() > 0.0 && rect.height() > 0.0
+    view_rect_is_valid(rect) && rect.width() > 0.0 && rect.height() > 0.0
 }
 
 pub(crate) fn view_span_is_valid(span: &Range<f64>) -> bool {
-    span.start.is_finite() && span.end.is_finite() && span.start <= span.end
+    let extent = span.end - span.start;
+    span.start.is_finite() && span.end.is_finite() && extent.is_finite() && extent >= 0.0
 }
 
 pub(crate) fn world_range_is_valid(range: &Range<f64>) -> bool {
-    range.start.is_finite() && range.end.is_finite() && range.start < range.end
+    view_span_is_valid(range) && range.start < range.end
 }
 
 pub(crate) fn sanitize_grid_spacing_base(base: f64) -> f64 {

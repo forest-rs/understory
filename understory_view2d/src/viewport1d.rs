@@ -64,18 +64,15 @@ impl Viewport1D {
 
     /// Sets the view span in device coordinates.
     ///
-    /// This does not change zoom or pan, but it may affect the visible world
-    /// region. Clamping is applied afterwards if world bounds are set.
-    /// Non-finite or reversed spans are ignored.
+    /// Zoom is preserved and world bounds may adjust the pan. Invalid spans
+    /// and changes that produce an unrepresentable mapping are ignored.
     pub fn set_view_span(&mut self, span: Range<f64>) {
         if !view_span_is_valid(&span) {
             return;
         }
-        if self.view_span.start == span.start && self.view_span.end == span.end {
-            return;
+        if self.view_span != span && self.update_mapping(span, self.zoom, self.pan) {
+            self.clamp_to_bounds();
         }
-        self.view_span = span;
-        self.clamp_to_bounds();
     }
 
     /// Sets optional world bounds used for clamping and view fitting.
@@ -129,13 +126,20 @@ impl Viewport1D {
     ///
     /// The provided range is normalized so that `min_zoom <= max_zoom`. The
     /// current zoom is clamped into the new range. Non-finite, zero, negative,
-    /// or subnormal limits are ignored.
+    /// or subnormal limits are ignored. Limits that require an
+    /// unrepresentable mapping leave the previous limits and zoom in place.
     pub fn set_zoom_limits(&mut self, min_zoom: f64, max_zoom: f64) {
         let (min_zoom, max_zoom) =
             normalize_zoom_limits(min_zoom, max_zoom, self.min_zoom, self.max_zoom);
+        let zoom = self.zoom.clamp(min_zoom, max_zoom);
+        if zoom != self.zoom {
+            if !self.update_mapping(self.view_span.clone(), zoom, self.pan) {
+                return;
+            }
+            self.clamp_to_bounds();
+        }
         self.min_zoom = min_zoom;
         self.max_zoom = max_zoom;
-        self.set_zoom(self.zoom);
     }
 
     /// Sets the zoom factor, clamping it into the configured zoom range.
@@ -146,11 +150,9 @@ impl Viewport1D {
             return;
         };
         let clamped = zoom.clamp(self.min_zoom, self.max_zoom);
-        if (self.zoom - clamped).abs() < f64::EPSILON {
-            return;
+        if self.zoom != clamped && self.update_mapping(self.view_span.clone(), clamped, self.pan) {
+            self.clamp_to_bounds();
         }
-        self.zoom = clamped;
-        self.clamp_to_bounds();
     }
 
     /// Sets the clamp mode for panning relative to world bounds.
@@ -187,11 +189,9 @@ impl Viewport1D {
             return;
         }
         let pan = self.pan + delta;
-        if !pan.is_finite() {
-            return;
+        if self.update_mapping(self.view_span.clone(), self.zoom, pan) {
+            self.clamp_to_bounds();
         }
-        self.pan = pan;
-        self.clamp_to_bounds();
     }
 
     /// Zooms around a given anchor point in view/device coordinates.
@@ -204,7 +204,7 @@ impl Viewport1D {
         }
         let old_zoom = self.zoom;
         let new_zoom = (old_zoom * factor).clamp(self.min_zoom, self.max_zoom);
-        if (new_zoom - old_zoom).abs() < f64::EPSILON {
+        if new_zoom == old_zoom {
             return;
         }
 
@@ -212,18 +212,10 @@ impl Viewport1D {
         if !old_world.is_finite() {
             return;
         }
-        let new_anchor_view = self.view_span.start + self.pan + new_zoom * old_world;
-        if !new_anchor_view.is_finite() {
-            return;
+        let pan = (anchor_view_x - self.view_span.start) - new_zoom * old_world;
+        if self.update_mapping(self.view_span.clone(), new_zoom, pan) {
+            self.clamp_to_bounds();
         }
-        let delta_view = anchor_view_x - new_anchor_view;
-        let pan = self.pan + delta_view;
-        if !delta_view.is_finite() || !pan.is_finite() {
-            return;
-        }
-        self.zoom = new_zoom;
-        self.pan = pan;
-        self.clamp_to_bounds();
     }
 
     /// Fits the entire world bounds into the view span.
@@ -287,13 +279,9 @@ impl Viewport1D {
                 self.view_span.start - world_range.start * zoom
             }
         };
-        if !pan.is_finite() {
-            return;
+        if self.update_mapping(self.view_span.clone(), zoom, pan) {
+            self.clamp_to_bounds();
         }
-
-        self.zoom = zoom;
-        self.pan = pan;
-        self.clamp_to_bounds();
     }
 
     /// Centers the view on the given world-space coordinate.
@@ -379,6 +367,18 @@ impl Viewport1D {
         }
     }
 
+    fn update_mapping(&mut self, view_span: Range<f64>, zoom: f64, pan: f64) -> bool {
+        let extent = view_span.end - view_span.start;
+        let visible = (-pan / zoom)..((extent - pan) / zoom);
+        if !(view_span.start + pan).is_finite() || !view_span_is_valid(&visible) {
+            return false;
+        }
+        self.view_span = view_span;
+        self.zoom = zoom;
+        self.pan = pan;
+        true
+    }
+
     fn clamp_to_bounds(&mut self) {
         if self.clamp_mode == ClampMode::None {
             return;
@@ -404,9 +404,7 @@ impl Viewport1D {
         if dx != 0.0 {
             let delta_view = -dx * self.zoom;
             let pan = self.pan + delta_view;
-            if delta_view.is_finite() && pan.is_finite() {
-                self.pan = pan;
-            }
+            self.update_mapping(self.view_span.clone(), self.zoom, pan);
         }
     }
 }
@@ -608,6 +606,22 @@ mod tests {
         let spacing = vp.suggest_grid_spacing(f64::NAN);
         assert!(spacing.is_finite());
         assert!(spacing > 0.0);
+    }
+
+    #[test]
+    fn zoom_limits_require_a_finite_visible_range() {
+        let mut vp = Viewport1D::new(0.0..100.0);
+        let limits = vp.zoom_limits();
+        vp.set_zoom_limits(1e-307, 1e-307);
+        assert_eq!(vp.zoom_limits(), limits);
+        assert_eq!(vp.visible_world_range(), 0.0..100.0);
+
+        vp.set_zoom_limits(1e-210, 1e210);
+        for zoom in [1e-200, 2e-200, 1e200] {
+            vp.set_zoom(zoom);
+            assert_eq!(vp.zoom(), zoom);
+            assert!((vp.view_to_world_x(vp.world_to_view_x(3.0)) - 3.0).abs() < 1e-12);
+        }
     }
 
     #[test]
