@@ -104,6 +104,24 @@
 //! assert_eq!(view.world_to_view_rect(selection).center().x, 292.0);
 //! ```
 //!
+//! ## Restoring a camera
+//!
+//! Save a pose to keep a world-space center and zoom across viewport sizes.
+//!
+//! ```rust
+//! use kurbo::{Point, Rect};
+//! use understory_view2d::Viewport2D;
+//!
+//! let mut editor = Viewport2D::new(Rect::new(0.0, 0.0, 800.0, 600.0));
+//! editor.set_zoom(4.0);
+//! editor.center_on(Point::new(120.0, 80.0));
+//! let bookmark = editor.pose();
+//!
+//! let mut second_view = Viewport2D::new(Rect::new(30.0, 50.0, 430.0, 350.0));
+//! second_view.set_pose(bookmark);
+//! assert_eq!(second_view.pose(), bookmark);
+//! ```
+//!
 //! ## Design notes
 //!
 //! - Cameras are axis-aligned with a **uniform** zoom factor.
@@ -156,4 +174,4 @@ mod viewport2d;
 
 pub use modes::{ClampMode, FitMode};
 pub use viewport1d::{Viewport1D, Viewport1DDebugInfo};
-pub use viewport2d::{Viewport2D, Viewport2DDebugInfo, Viewport2DSnapshot};
+pub use viewport2d::{Viewport2D, Viewport2DDebugInfo, Viewport2DPose, Viewport2DSnapshot};
