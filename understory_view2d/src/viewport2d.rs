@@ -3,7 +3,7 @@
 
 use kurbo::{Affine, Insets, Point, Rect, Vec2};
 
-use crate::modes::{ClampMode, FitMode};
+use crate::modes::{ClampMode, FitMode, shift_to_overlap};
 use crate::validation::{
     nice_grid_spacing, normalize_zoom_limits, point_is_finite, sanitize_zoom_value, vec2_is_finite,
     view_rect_is_valid, world_rect_is_valid,
@@ -26,6 +26,7 @@ pub struct Viewport2D {
     min_zoom: f64,
     max_zoom: f64,
     clamp_mode: ClampMode,
+    min_visible_extent: f64,
     fit_mode: FitMode,
     world_to_view: Affine,
     view_to_world: Affine,
@@ -55,6 +56,7 @@ impl Viewport2D {
             min_zoom: 1e-3,
             max_zoom: 1e3,
             clamp_mode: ClampMode::default(),
+            min_visible_extent: 0.0,
             fit_mode: FitMode::default(),
             world_to_view: Affine::translate(origin),
             view_to_world: Affine::translate(-origin),
@@ -162,6 +164,25 @@ impl Viewport2D {
         self.clamp_mode
     }
 
+    /// Returns the configured minimum visible extent along each axis in view units.
+    #[must_use]
+    pub fn min_visible_extent(&self) -> f64 {
+        self.min_visible_extent
+    }
+
+    /// Sets the minimum overlap with world bounds along each axis, in view units.
+    ///
+    /// Applies when [`ClampMode::KeepSomeVisible`] is active. The effective
+    /// minimum along an axis is limited by the view and the bounds. A zero
+    /// extent allows the view to touch the bounds. Negative and non-finite
+    /// inputs are ignored.
+    pub fn set_min_visible_extent(&mut self, extent: f64) {
+        if extent.is_finite() && extent >= 0.0 && self.min_visible_extent != extent {
+            self.min_visible_extent = extent;
+            self.clamp_to_bounds();
+        }
+    }
+
     /// Sets how fitted content should be positioned inside the view rect.
     pub fn set_fit_mode(&mut self, mode: FitMode) {
         self.fit_mode = mode;
@@ -191,13 +212,24 @@ impl Viewport2D {
     /// This adjusts the pan offset and then applies clamping relative to world
     /// bounds if configured. Non-finite deltas are ignored.
     pub fn pan_by_view(&mut self, delta: Vec2) {
+        let _ = self.pan_by_view_with_feedback(delta);
+    }
+
+    /// Pans by a view-space delta and returns the applied delta in view units.
+    ///
+    /// The returned displacement includes the effect of world bounds. A
+    /// nested gesture handler can pass the difference between the requested
+    /// and applied deltas to another view. Non-finite requests return zero.
+    #[must_use]
+    pub fn pan_by_view_with_feedback(&mut self, delta: Vec2) -> Vec2 {
         if delta == Vec2::ZERO || !vec2_is_finite(delta) {
-            return;
+            return Vec2::ZERO;
         }
-        let pan = self.pan + delta;
-        if self.update_mapping(self.view_rect, self.zoom, pan) {
+        let previous = self.pan;
+        if self.update_mapping(self.view_rect, self.zoom, previous + delta) {
             self.clamp_to_bounds();
         }
+        self.pan - previous
     }
 
     /// Zooms around a given anchor point in view/device coordinates.
@@ -481,30 +513,14 @@ impl Viewport2D {
             return;
         }
 
-        let mut dx = 0.0;
-        let mut dy = 0.0;
-
-        // Horizontal clamping: keep some overlap between visible rect and bounds.
-        if visible.max_x() < bounds.min_x() {
-            dx = bounds.min_x() - visible.max_x();
-        } else if visible.min_x() > bounds.max_x() {
-            dx = bounds.max_x() - visible.min_x();
-        }
-
-        // Vertical clamping.
-        if visible.max_y() < bounds.min_y() {
-            dy = bounds.min_y() - visible.max_y();
-        } else if visible.min_y() > bounds.max_y() {
-            dy = bounds.max_y() - visible.min_y();
-        }
-
-        if dx != 0.0 || dy != 0.0 {
-            // Adjust pan so that the visible world rect moves by `dx`/`dy`
-            // in world space. Increasing pan moves the world in the negative
-            // direction, so we need to negate.
-            let scale = self.zoom;
-            let delta_view = Vec2::new(-dx * scale, -dy * scale);
-            let pan = self.pan + delta_view;
+        let minimum = self.min_visible_extent / self.zoom;
+        let shift = Vec2::new(
+            shift_to_overlap(visible.x0..visible.x1, bounds.x0..bounds.x1, minimum),
+            shift_to_overlap(visible.y0..visible.y1, bounds.y0..bounds.y1, minimum),
+        );
+        if shift != Vec2::ZERO {
+            // Moving the visible world region shifts the rendered content in the opposite direction.
+            let pan = self.pan - self.world_to_view_vec(shift);
             self.update_mapping(self.view_rect, self.zoom, pan);
         }
     }
@@ -778,6 +794,28 @@ mod tests {
         let origin = view_rect.origin();
         assert!((view_origin_world.x - origin.x).abs() < 1e-6);
         assert!((view_origin_world.y - origin.y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pan_feedback_reports_each_axis_after_clamping_to_visible_extent() {
+        let mut vp = Viewport2D::new(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let bounds = Rect::new(0.0, 0.0, 50.0, 4.0);
+        vp.set_world_bounds(Some(bounds));
+        vp.set_zoom(2.0);
+        vp.set_min_visible_extent(10.0);
+
+        assert_eq!(
+            vp.pan_by_view_with_feedback(Vec2::new(1_000.0, 1_000.0)),
+            Vec2::new(90.0, 92.0),
+        );
+        assert_eq!(
+            vp.visible_world_rect().intersect(bounds),
+            Rect::new(0.0, 0.0, 5.0, 4.0),
+        );
+        assert_eq!(
+            vp.pan_by_view_with_feedback(Vec2::new(5.0, 5.0)),
+            Vec2::ZERO,
+        );
     }
 
     #[test]

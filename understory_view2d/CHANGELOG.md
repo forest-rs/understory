@@ -16,6 +16,8 @@ You can find its changes [documented below](#010-2026-05-17).
 ### Added
 
 - Capture and restore a 2D camera pose using its world-space center and zoom.
+- Configure minimum visible overlap in view units and report applied pan
+  deltas in 1D and 2D.
 
 ### Fixed
 

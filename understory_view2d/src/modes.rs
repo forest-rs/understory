@@ -1,6 +1,8 @@
 // Copyright 2025 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use core::ops::Range;
+
 /// Clamp behavior for panning and fitting relative to optional world bounds.
 ///
 /// This enum is shared by both [`crate::Viewport2D`] and [`crate::Viewport1D`].
@@ -8,12 +10,24 @@
 pub enum ClampMode {
     /// Do not apply any clamping; the view may move/zoom freely.
     None,
-    /// Clamp so that the view never moves completely outside the world bounds.
+    /// Clamp to keep the view touching or overlapping the world bounds.
     ///
-    /// When world bounds are present, this mode keeps at least some portion of
-    /// them visible if possible.
+    /// Set a positive minimum visible extent on the viewport to require
+    /// overlap up to the available view and content extent.
     #[default]
     KeepSomeVisible,
+}
+
+pub(crate) fn shift_to_overlap(visible: Range<f64>, bounds: Range<f64>, minimum: f64) -> f64 {
+    let overlap = minimum
+        .min(visible.end - visible.start)
+        .min(bounds.end - bounds.start);
+    let shift_forward = (bounds.start + overlap) - visible.end;
+    if shift_forward > 0.0 {
+        shift_forward
+    } else {
+        ((bounds.end - overlap) - visible.start).min(0.0)
+    }
 }
 
 /// How fitted content should be positioned inside the view.
