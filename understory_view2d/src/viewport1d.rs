@@ -279,37 +279,56 @@ impl Viewport1D {
         self.set_visible_world_range((world_range.start - padding)..(world_range.end + padding));
     }
 
+    /// Fits a world-space range with leading and trailing margins in view units.
+    ///
+    /// [`FitMode`] positions the range within the inset span, subject to zoom
+    /// limits and world clamping. The viewport retains its full view span.
+    /// Empty or non-finite world ranges, negative or non-finite insets, and
+    /// insets that leave no usable view span are ignored.
+    pub fn fit_range_with_insets(
+        &mut self,
+        world_range: Range<f64>,
+        start_inset: f64,
+        end_inset: f64,
+    ) {
+        if !start_inset.is_finite()
+            || !end_inset.is_finite()
+            || start_inset < 0.0
+            || end_inset < 0.0
+        {
+            return;
+        }
+        let fit_span = (self.view_span.start + start_inset)..(self.view_span.end - end_inset);
+        self.fit_range_in_span(world_range, fit_span);
+    }
+
     /// Sets the exact world-space range that should be visible through the current view span.
     ///
     /// This updates zoom and pan so that [`Self::visible_world_range`] matches
     /// `world_range`, subject to zoom limits and optional clamping. Non-finite
     /// or empty ranges are ignored.
     pub fn set_visible_world_range(&mut self, world_range: Range<f64>) {
-        if !world_range_is_valid(&world_range) {
-            return;
-        }
-        let w_len = world_range.end - world_range.start;
-        if w_len <= 0.0 {
-            return;
-        }
-        let v_len = self.view_span.end - self.view_span.start;
-        if v_len <= 0.0 {
+        self.fit_range_in_span(world_range, self.view_span.clone());
+    }
+
+    fn fit_range_in_span(&mut self, world_range: Range<f64>, fit_span: Range<f64>) {
+        if !world_range_is_valid(&world_range) || !world_range_is_valid(&fit_span) {
             return;
         }
 
+        let w_len = world_range.end - world_range.start;
+        let v_len = fit_span.end - fit_span.start;
         let target_zoom = v_len / w_len.max(f64::MIN_POSITIVE);
         let zoom = target_zoom.clamp(self.min_zoom, self.max_zoom);
-        let pan = match self.fit_mode {
-            FitMode::Center => {
-                let view_center = (self.view_span.start + self.view_span.end) * 0.5;
-                let world_center = (world_range.start + world_range.end) * 0.5;
-                view_center - (world_center * zoom)
-            }
-            FitMode::AlignMin => {
-                // Align world min to view start.
-                self.view_span.start - world_range.start * zoom
-            }
-        };
+        let leading = fit_span.start - self.view_span.start;
+        let pan = leading
+            + match self.fit_mode {
+                FitMode::Center => {
+                    let world_center = world_range.start.midpoint(world_range.end);
+                    v_len * 0.5 - world_center * zoom
+                }
+                FitMode::AlignMin => -world_range.start * zoom,
+            };
         if self.update_mapping(self.view_span.clone(), zoom, pan) {
             self.clamp_to_bounds();
         }
@@ -319,13 +338,40 @@ impl Viewport1D {
     ///
     /// Non-finite coordinates are ignored.
     pub fn center_on(&mut self, world_x: f64) {
-        if !world_x.is_finite() {
+        self.set_pose(Viewport1DPose {
+            center: world_x,
+            zoom: self.zoom,
+        });
+    }
+
+    /// Returns the current world-space center and zoom.
+    #[must_use]
+    pub fn pose(&self) -> Viewport1DPose {
+        let visible = self.visible_world_range();
+        Viewport1DPose {
+            center: visible.start.midpoint(visible.end),
+            zoom: self.zoom,
+        }
+    }
+
+    /// Sets the zoom and centers the viewport on the given world coordinate together.
+    ///
+    /// The zoom is limited by the configured zoom range and world bounds may
+    /// adjust the resulting center. Invalid or unrepresentable poses leave
+    /// the previous mapping in place.
+    pub fn set_pose(&mut self, pose: Viewport1DPose) {
+        let Some(zoom) = sanitize_zoom_value(pose.zoom) else {
+            return;
+        };
+        if !pose.center.is_finite() {
             return;
         }
-        let view_center = (self.view_span.start + self.view_span.end) * 0.5;
-        let world_in_view = self.world_to_view_x(world_x);
-        let delta = view_center - world_in_view;
-        self.pan_by_view(delta);
+        let zoom = zoom.clamp(self.min_zoom, self.max_zoom);
+        let half_size = (self.view_span.end - self.view_span.start) * 0.5;
+        let pan = half_size - pose.center * zoom;
+        if self.update_mapping(self.view_span.clone(), zoom, pan) {
+            self.clamp_to_bounds();
+        }
     }
 
     /// Returns the visible world-space range.
@@ -346,6 +392,18 @@ impl Viewport1D {
     #[must_use]
     pub fn view_to_world_x(&self, x: f64) -> f64 {
         (x - self.view_span.start - self.pan) / self.zoom
+    }
+
+    /// Converts a world-space displacement into view units using the current zoom.
+    #[must_use]
+    pub fn world_to_view_delta(&self, delta: f64) -> f64 {
+        delta * self.zoom
+    }
+
+    /// Converts a view-space displacement into world units using the current zoom.
+    #[must_use]
+    pub fn view_to_world_delta(&self, delta: f64) -> f64 {
+        delta / self.zoom
     }
 
     /// Convenience conversion from a `Point`, using its X coordinate.
@@ -372,6 +430,19 @@ impl Viewport1D {
     #[must_use]
     pub fn suggest_grid_spacing(&self, base: f64) -> f64 {
         nice_grid_spacing(self.world_units_per_pixel_x(), base)
+    }
+
+    /// Captures the effective mapping and visible world range.
+    ///
+    /// Compare the zoom and offset to detect changes to view positions. The
+    /// visible range can be compared independently to detect changes to culling.
+    #[must_use]
+    pub fn snapshot(&self) -> Viewport1DSnapshot {
+        Viewport1DSnapshot {
+            zoom: self.zoom,
+            world_to_view_offset: self.view_span.start + self.pan,
+            visible_world_range: self.visible_world_range(),
+        }
     }
 
     /// Snapshot of the current 1D viewport state for debugging and inspection.
@@ -432,6 +503,29 @@ impl Viewport1D {
     }
 }
 
+/// A restorable camera position for a [`Viewport1D`].
+///
+/// The center refers to world coordinates and can be restored in a different
+/// view span.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport1DPose {
+    /// World coordinate at the center of the view.
+    pub center: f64,
+    /// View units per world unit.
+    pub zoom: f64,
+}
+
+/// The effective mapping and visible world range of a [`Viewport1D`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Viewport1DSnapshot {
+    /// View units per world unit.
+    pub zoom: f64,
+    /// View coordinate of the world origin.
+    pub world_to_view_offset: f64,
+    /// World-space range visible through the view.
+    pub visible_world_range: Range<f64>,
+}
+
 /// Debug snapshot of a [`Viewport1D`] state.
 #[derive(Clone, Debug)]
 pub struct Viewport1DDebugInfo {
@@ -461,7 +555,7 @@ mod tests {
 
     use kurbo::Point;
 
-    use super::{ClampMode, FitMode, Viewport1D};
+    use super::{ClampMode, FitMode, Viewport1D, Viewport1DPose};
 
     #[test]
     fn world_view_roundtrip_1d() {
@@ -487,6 +581,70 @@ mod tests {
         let world_at_anchor_after = vp.view_to_world_x(anchor_view);
 
         assert!((world_at_anchor_after - world_at_anchor_before).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fit_range_respects_the_view_span_origin() {
+        let mut vp = Viewport1D::new(100.0..400.0);
+        for mode in [FitMode::Center, FitMode::AlignMin] {
+            vp.set_fit_mode(mode);
+            vp.fit_range(10.0..110.0);
+            assert_eq!(vp.visible_world_range(), 10.0..110.0);
+            assert_eq!(vp.world_to_view_x(10.0), 100.0);
+        }
+    }
+
+    #[test]
+    fn fit_range_with_insets_uses_view_units_and_respects_fit_mode() {
+        let mut vp = Viewport1D::new(100.0..500.0);
+        vp.fit_range_with_insets(10.0..150.0, 40.0, 80.0);
+        assert_eq!(vp.zoom(), 2.0);
+        assert_eq!(vp.world_to_view_x(10.0), 140.0);
+        assert_eq!(vp.world_to_view_x(150.0), 420.0);
+        assert_eq!(vp.view_span(), 100.0..500.0);
+
+        vp.set_zoom_limits(0.5, 1.0);
+        vp.fit_range_with_insets(10.0..150.0, 40.0, 80.0);
+        assert_eq!(vp.world_to_view_x(10.0), 210.0);
+        vp.set_fit_mode(FitMode::AlignMin);
+        vp.fit_range_with_insets(10.0..150.0, 40.0, 80.0);
+        assert_eq!(vp.world_to_view_x(10.0), 140.0);
+        assert_eq!(vp.world_to_view_x(150.0), 280.0);
+
+        let before = vp.snapshot();
+        for (start, end) in [(f64::INFINITY, 10.0), (20.0, -1.0), (200.0, 200.0)] {
+            vp.fit_range_with_insets(10.0..150.0, start, end);
+            assert_eq!(vp.snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn pose_and_snapshot_distinguish_world_state_from_view_placement() {
+        let pose = Viewport1DPose {
+            center: 120.0,
+            zoom: 4.0,
+        };
+        let mut timeline = Viewport1D::new(0.0..800.0);
+        timeline.set_pose(pose);
+        assert_eq!(timeline.pose(), pose);
+        assert_eq!(timeline.world_to_view_delta(3.0), 12.0);
+        assert_eq!(timeline.view_to_world_delta(12.0), 3.0);
+
+        let before = timeline.snapshot();
+        timeline.set_view_span(100.0..900.0);
+        let moved = timeline.snapshot();
+        assert_eq!(moved.zoom, before.zoom);
+        assert_eq!(moved.visible_world_range, before.visible_world_range);
+        assert_eq!(
+            moved.world_to_view_offset,
+            before.world_to_view_offset + 100.0
+        );
+
+        let mut overview = Viewport1D::new(200.0..600.0);
+        overview.set_pose(timeline.pose());
+        assert_eq!(overview.pose(), pose);
+        assert_eq!(overview.world_to_view_x(pose.center), 400.0);
+        assert_ne!(overview.visible_world_range(), moved.visible_world_range);
     }
 
     #[test]
