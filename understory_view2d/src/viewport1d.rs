@@ -5,7 +5,7 @@ use core::ops::Range;
 
 use kurbo::Point;
 
-use crate::modes::{ClampMode, FitMode};
+use crate::modes::{ClampMode, FitMode, shift_to_overlap};
 use crate::validation::{
     nice_grid_spacing, normalize_zoom_limits, sanitize_zoom_value, view_span_is_valid,
     world_range_is_valid,
@@ -26,6 +26,7 @@ pub struct Viewport1D {
     min_zoom: f64,
     max_zoom: f64,
     clamp_mode: ClampMode,
+    min_visible_extent: f64,
     fit_mode: FitMode,
 }
 
@@ -52,6 +53,7 @@ impl Viewport1D {
             min_zoom: 1e-6,
             max_zoom: 1e6,
             clamp_mode: ClampMode::default(),
+            min_visible_extent: 0.0,
             fit_mode: FitMode::default(),
         }
     }
@@ -169,6 +171,24 @@ impl Viewport1D {
         self.clamp_mode
     }
 
+    /// Returns the configured minimum visible extent in view units.
+    #[must_use]
+    pub fn min_visible_extent(&self) -> f64 {
+        self.min_visible_extent
+    }
+
+    /// Sets the minimum overlap with world bounds in view units.
+    ///
+    /// Applies when [`ClampMode::KeepSomeVisible`] is active. The effective
+    /// minimum is limited by the view and the bounds. A zero extent allows the
+    /// view to touch the bounds. Negative and non-finite inputs are ignored.
+    pub fn set_min_visible_extent(&mut self, extent: f64) {
+        if extent.is_finite() && extent >= 0.0 && self.min_visible_extent != extent {
+            self.min_visible_extent = extent;
+            self.clamp_to_bounds();
+        }
+    }
+
     /// Sets how fitted content should be positioned inside the view span.
     pub fn set_fit_mode(&mut self, mode: FitMode) {
         self.fit_mode = mode;
@@ -185,13 +205,24 @@ impl Viewport1D {
     /// This adjusts the pan offset and then applies clamping relative to world
     /// bounds if configured. Non-finite deltas are ignored.
     pub fn pan_by_view(&mut self, delta: f64) {
+        let _ = self.pan_by_view_with_feedback(delta);
+    }
+
+    /// Pans by a view-space delta and returns the applied delta in view units.
+    ///
+    /// The returned displacement includes the effect of world bounds. A
+    /// nested gesture handler can pass the difference between the requested
+    /// and applied deltas to another view. Non-finite requests return zero.
+    #[must_use]
+    pub fn pan_by_view_with_feedback(&mut self, delta: f64) -> f64 {
         if delta == 0.0 || !delta.is_finite() {
-            return;
+            return 0.0;
         }
-        let pan = self.pan + delta;
-        if self.update_mapping(self.view_span.clone(), self.zoom, pan) {
+        let previous = self.pan;
+        if self.update_mapping(self.view_span.clone(), self.zoom, previous + delta) {
             self.clamp_to_bounds();
         }
+        self.pan - previous
     }
 
     /// Zooms around a given anchor point in view/device coordinates.
@@ -393,17 +424,9 @@ impl Viewport1D {
             return;
         }
 
-        let mut dx = 0.0;
-
-        if visible.end < bounds.start {
-            dx = bounds.start - visible.end;
-        } else if visible.start > bounds.end {
-            dx = bounds.end - visible.start;
-        }
-
-        if dx != 0.0 {
-            let delta_view = -dx * self.zoom;
-            let pan = self.pan + delta_view;
+        let shift = shift_to_overlap(visible, bounds.clone(), self.min_visible_extent / self.zoom);
+        if shift != 0.0 {
+            let pan = self.pan - shift * self.zoom;
             self.update_mapping(self.view_span.clone(), self.zoom, pan);
         }
     }
@@ -486,6 +509,22 @@ mod tests {
         vp.fit_range(world_range.clone());
         let mapped_min = vp.world_to_view_x(world_range.start);
         assert!((mapped_min - view_span.start).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pan_feedback_reports_applied_movement_with_a_minimum_visible_extent() {
+        let mut vp = Viewport1D::new(0.0..100.0);
+        vp.set_world_bounds(Some(0.0..50.0));
+        assert_eq!(vp.pan_by_view_with_feedback(1_000.0), 100.0);
+        assert_eq!(vp.visible_world_range(), -100.0..0.0);
+
+        vp.set_min_visible_extent(10.0);
+        assert_eq!(vp.visible_world_range(), -90.0..10.0);
+        assert_eq!(vp.pan_by_view_with_feedback(20.0), 0.0);
+        assert_eq!(vp.pan_by_view_with_feedback(-250.0), -130.0);
+        assert_eq!(vp.visible_world_range(), 40.0..140.0);
+        vp.set_min_visible_extent(f64::NAN);
+        assert_eq!(vp.min_visible_extent(), 10.0);
     }
 
     #[test]

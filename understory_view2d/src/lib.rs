@@ -132,6 +132,23 @@
 //!   as inertia are expected to live in higher-level crates built on top of
 //!   this one.
 //!
+//! ## Panning near content edges
+//!
+//! A viewport with world bounds can keep a minimum part of the content visible.
+//! Use the applied pan to find the movement still available to a parent view.
+//!
+//! ```rust
+//! use kurbo::{Rect, Vec2};
+//! use understory_view2d::Viewport2D;
+//!
+//! let mut view = Viewport2D::new(Rect::new(0.0, 0.0, 100.0, 80.0));
+//! view.set_world_bounds(Some(Rect::new(0.0, 0.0, 50.0, 40.0)));
+//! view.set_min_visible_extent(10.0);
+//! let requested = Vec2::new(120.0, 0.0);
+//! let applied = view.pan_by_view_with_feedback(requested);
+//! assert_eq!(requested - applied, Vec2::new(30.0, 0.0));
+//! ```
+//!
 //! ## Culling example
 //!
 //! `Viewport2D` can be used to compute a visible world rectangle for culling.
