@@ -87,6 +87,11 @@
 //! // Convert a device-space X coordinate into world-space time.
 //! let device_x = 400.0;
 //! let world_t = view.view_to_world_x(device_x);
+//!
+//! // Leave 20 view units on the left and 60 on the right when framing a clip.
+//! view.fit_range_with_insets(10.0..100.0, 20.0, 60.0);
+//! assert_eq!(view.world_to_view_x(10.0), 20.0);
+//! assert_eq!(view.world_to_view_x(100.0), 740.0);
 //! ```
 //!
 //! ## Framing a selection
@@ -190,5 +195,5 @@ mod viewport1d;
 mod viewport2d;
 
 pub use modes::{ClampMode, FitMode};
-pub use viewport1d::{Viewport1D, Viewport1DDebugInfo};
+pub use viewport1d::{Viewport1D, Viewport1DDebugInfo, Viewport1DPose, Viewport1DSnapshot};
 pub use viewport2d::{Viewport2D, Viewport2DDebugInfo, Viewport2DPose, Viewport2DSnapshot};
