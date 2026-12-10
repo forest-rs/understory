@@ -284,13 +284,43 @@ impl Viewport2D {
     ///
     /// Non-finite points are ignored.
     pub fn center_on(&mut self, world_pt: Point) {
-        if !point_is_finite(world_pt) {
+        self.set_pose(Viewport2DPose {
+            center: world_pt,
+            zoom: self.zoom,
+        });
+    }
+
+    /// Returns the current world-space center and zoom.
+    #[must_use]
+    pub fn pose(&self) -> Viewport2DPose {
+        let visible = self.visible_world_rect();
+        Viewport2DPose {
+            center: Point::new(
+                visible.x0.midpoint(visible.x1),
+                visible.y0.midpoint(visible.y1),
+            ),
+            zoom: self.zoom,
+        }
+    }
+
+    /// Sets the zoom and centers the viewport on the given world point together.
+    ///
+    /// The zoom is limited by the configured zoom range and world bounds may
+    /// adjust the resulting center. Invalid or unrepresentable poses leave
+    /// the previous mapping in place.
+    pub fn set_pose(&mut self, pose: Viewport2DPose) {
+        let Some(zoom) = sanitize_zoom_value(pose.zoom) else {
+            return;
+        };
+        if !point_is_finite(pose.center) {
             return;
         }
-        let view_center = self.view_rect.center();
-        let world_in_view = self.world_to_view_point(world_pt);
-        let delta = view_center - world_in_view;
-        self.pan_by_view(delta);
+        let zoom = zoom.clamp(self.min_zoom, self.max_zoom);
+        let half_size = self.view_rect.size().to_vec2() * 0.5;
+        let pan = half_size - pose.center.to_vec2() * zoom;
+        if self.update_mapping(self.view_rect, zoom, pan) {
+            self.clamp_to_bounds();
+        }
     }
 
     /// Returns the visible world-space rectangle.
@@ -480,6 +510,18 @@ impl Viewport2D {
     }
 }
 
+/// A restorable camera position for a [`Viewport2D`].
+///
+/// A pose can be saved and applied to a viewport with a different view
+/// rectangle. Its center refers to world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport2DPose {
+    /// World point at the center of the view.
+    pub center: Point,
+    /// Uniform view units per world unit.
+    pub zoom: f64,
+}
+
 /// The effective mapping and visible world region of a [`Viewport2D`].
 ///
 /// Snapshots compare the current results of the viewport, including across
@@ -522,7 +564,7 @@ pub struct Viewport2DDebugInfo {
 mod tests {
     use kurbo::{Insets, Point, Rect, Vec2};
 
-    use super::{ClampMode, FitMode, Viewport2D};
+    use super::{ClampMode, FitMode, Viewport2D, Viewport2DPose};
 
     #[test]
     fn basic_world_view_roundtrip() {
@@ -630,6 +672,36 @@ mod tests {
 
         assert!((world_at_anchor_after.x - world_at_anchor_before.x).abs() < 1e-9);
         assert!((world_at_anchor_after.y - world_at_anchor_before.y).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pose_restores_center_and_zoom_in_a_different_view_rectangle() {
+        let mut source = Viewport2D::new(Rect::new(10.0, 20.0, 210.0, 120.0));
+        source.set_zoom(4.0);
+        source.center_on(Point::new(38.0, -25.0));
+        let pose = source.pose();
+        assert_eq!(
+            pose,
+            Viewport2DPose {
+                center: Point::new(38.0, -25.0),
+                zoom: 4.0
+            }
+        );
+
+        let rect = Rect::new(300.0, 400.0, 700.0, 800.0);
+        let mut target = Viewport2D::new(rect);
+        target.set_pose(pose);
+        assert_eq!(target.pose(), pose);
+        assert_eq!(target.world_to_view_point(pose.center), rect.center());
+
+        target.set_zoom_limits(1.0, 2.0);
+        target.set_pose(pose);
+        assert_eq!(target.pose(), Viewport2DPose { zoom: 2.0, ..pose });
+        target.set_pose(Viewport2DPose {
+            center: Point::new(f64::INFINITY, 0.0),
+            ..pose
+        });
+        assert_eq!(target.pose(), Viewport2DPose { zoom: 2.0, ..pose });
     }
 
     #[test]

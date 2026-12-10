@@ -13,6 +13,10 @@ You can find its changes [documented below](#010-2026-05-17).
 
 ## [Unreleased]
 
+### Added
+
+- Capture and restore a 2D camera pose using its world-space center and zoom.
+
 ### Fixed
 
 - Preserve finite camera mappings across extreme zoom, pan, and resize requests.
