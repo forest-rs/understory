@@ -90,7 +90,7 @@ fn complete_k_ary_tree_model(total_nodes: usize, branching: usize) -> SyntheticM
     assert!(branching > 0, "branching must be positive");
     let mut nodes: Vec<Node> = Vec::with_capacity(total_nodes);
     for index in 0..total_nodes {
-        let parent = (index > 0).then_some((index - 1) / branching);
+        let parent = index.checked_sub(1).map(|i| i / branching);
         let first_child = {
             let child = index.saturating_mul(branching).saturating_add(1);
             (child < total_nodes).then_some(child)
