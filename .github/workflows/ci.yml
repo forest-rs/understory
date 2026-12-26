@@ -13,21 +13,21 @@ env:
   # This should be limited to packages that are intended for publishing.
   RUST_MIN_VER_PKGS: >-
     -p understory_anchor
-    -p understory_overlay
     -p understory_axis
-    -p understory_property_binding
-    -p understory_property_expression
     -p understory_box_tree
     -p understory_event_state
     -p understory_focus
     -p understory_guide
     -p understory_index
-    -p understory_layer_tree
     -p understory_inspector
+    -p understory_layer_tree
     -p understory_outline
-    -p understory_presentation
+    -p understory_overlay
     -p understory_precise_hit
+    -p understory_presentation
     -p understory_property
+    -p understory_property_binding
+    -p understory_property_expression
     -p understory_responder
     -p understory_selection
     -p understory_style
