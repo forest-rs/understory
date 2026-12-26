@@ -1,40 +1,40 @@
 [workspace]
 resolver = "2"
 members = [
+  "benches",
+  "examples",
   "understory_anchor",
-  "understory_overlay",
-  "understory_axis",
   "understory_animation",
   "understory_animation_timeline",
-  "understory_property_binding",
-  "understory_property_expression",
-  "understory_guide",
-  "understory_index",
-  "understory_layer_tree",
+  "understory_axis",
   "understory_box_decoration",
   "understory_box_tree",
+  "understory_event_state",
   "understory_focus",
-  "understory_node_graph",
+  "understory_guide",
+  "understory_index",
   "understory_inspector",
+  "understory_layer_tree",
   "understory_motion",
+  "understory_node_graph",
   "understory_outline",
+  "understory_overlay",
+  "understory_precise_hit",
   "understory_presentation",
   "understory_presentation_properties",
-  "understory_precise_hit",
   "understory_property",
+  "understory_property_binding",
+  "understory_property_expression",
   "understory_responder",
   "understory_selection",
   "understory_style",
-  "understory_timing",
   "understory_tiling",
+  "understory_timeline_model",
+  "understory_timing",
   "understory_transcript",
   "understory_transition",
   "understory_view2d",
   "understory_virtual_list",
-  "understory_event_state",
-  "understory_timeline_model",
-  "benches",
-  "examples",
 ]
 
 [workspace.package]
@@ -47,53 +47,53 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/forest-rs/understory"
 
 [workspace.dependencies]
-# Kurbo supports no_std via its `libm` feature. Disable default features here and
-# let member crates opt into `std` or `libm` explicitly via their own features.
-kurbo = { version = "0.13.0", default-features = false }
 bitflags = "2.10.0"
 color = { version = "0.3.3", default-features = false }
 hashbrown = { version = "0.17.0", default-features = false, features = [
   "default-hasher",
 ] }
 invalidation = "0.2.0"
+# Kurbo supports no_std via its `libm` feature. Disable default features here and
+# let member crates opt into `std` or `libm` explicitly via their own features.
+kurbo = { version = "0.13.0", default-features = false }
 parlance = { version = "0.1.0", default-features = false }
 peniko = { version = "0.6.1", default-features = false }
-smallvec = { version = "1.13.2", default-features = false }
 serde = { version = "1.0.217", default-features = false, features = [
   "alloc",
   "derive",
 ] }
+smallvec = { version = "1.13.2", default-features = false }
 
 # Internal crate dependencies are centralized here so path dependencies carry
 # the version requirements needed for packaging.
+understory_anchor = { version = "0.1.0", path = "understory_anchor", default-features = false }
 understory_animation = { version = "0.1.0", path = "understory_animation", default-features = false }
 understory_animation_timeline = { version = "0.1.0", path = "understory_animation_timeline", default-features = false }
-understory_anchor = { version = "0.1.0", path = "understory_anchor", default-features = false }
-understory_overlay = { version = "0.1.0", path = "understory_overlay", default-features = false }
 understory_axis = { version = "0.1.0", path = "understory_axis", default-features = false }
-understory_property_binding = { version = "0.1.0", path = "understory_property_binding", default-features = false }
 understory_box_decoration = { version = "0.1.0", path = "understory_box_decoration", default-features = false }
 understory_box_tree = { version = "0.0.1", path = "understory_box_tree", default-features = false }
 understory_event_state = { version = "0.1.0", path = "understory_event_state", default-features = false }
 understory_focus = { version = "0.1.0", path = "understory_focus", default-features = false }
 understory_guide = { version = "0.1.0", path = "understory_guide", default-features = false }
 understory_index = { version = "0.0.1", path = "understory_index", default-features = false }
-understory_layer_tree = { version = "0.1.0", path = "understory_layer_tree", default-features = false }
 understory_inspector = { version = "0.1.0", path = "understory_inspector", default-features = false }
+understory_layer_tree = { version = "0.1.0", path = "understory_layer_tree", default-features = false }
 understory_motion = { version = "0.1.0", path = "understory_motion", default-features = false }
 understory_node_graph = { version = "0.1.0", path = "understory_node_graph", default-features = false }
 understory_outline = { version = "0.1.0", path = "understory_outline", default-features = false }
+understory_overlay = { version = "0.1.0", path = "understory_overlay", default-features = false }
+understory_precise_hit = { version = "0.1.0", path = "understory_precise_hit", default-features = false }
 understory_presentation = { version = "0.1.0", path = "understory_presentation", default-features = false }
 understory_presentation_properties = { version = "0.1.0", path = "understory_presentation_properties", default-features = false }
-understory_precise_hit = { version = "0.1.0", path = "understory_precise_hit", default-features = false }
 understory_property = { version = "0.1.0", path = "understory_property", default-features = false }
+understory_property_binding = { version = "0.1.0", path = "understory_property_binding", default-features = false }
 understory_property_expression = { version = "0.1.0", path = "understory_property_expression", default-features = false }
 understory_responder = { version = "0.1.0", path = "understory_responder", default-features = false }
 understory_selection = { version = "0.1.0", path = "understory_selection", default-features = false }
 understory_style = { version = "0.1.0", path = "understory_style", default-features = false }
-understory_timing = { version = "0.1.2", path = "understory_timing", default-features = false }
 understory_tiling = { version = "0.1.0", path = "understory_tiling", default-features = false }
 understory_timeline_model = { version = "0.1.0", path = "understory_timeline_model", default-features = false }
+understory_timing = { version = "0.1.2", path = "understory_timing", default-features = false }
 understory_transcript = { version = "0.1.0", path = "understory_transcript", default-features = false }
 understory_transition = { version = "0.1.0", path = "understory_transition", default-features = false }
 understory_view2d = { version = "0.1.0", path = "understory_view2d", default-features = false }

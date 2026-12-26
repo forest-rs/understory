@@ -1,4 +1,4 @@
-// Copyright 2026 the Subduction Authors and the Understory Authors
+// Copyright 2026 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Layer-level hit testing.
