@@ -376,7 +376,6 @@ impl<Target> TimerQueue<Target> {
     /// This iterator is for inspection and host-side diagnostics. The queue
     /// owns the ordering; hosts usually only need [`TimerQueue::next_deadline`]
     /// and [`TimerQueue::pop_expired`] during normal operation.
-    #[must_use]
     pub fn pending_timers(
         &self,
     ) -> impl ExactSizeIterator<Item = &PendingTimer<Target>> + DoubleEndedIterator + '_ {
