@@ -22,6 +22,7 @@ env:
     -p understory_focus
     -p understory_guide
     -p understory_index
+    -p understory_layer_tree
     -p understory_inspector
     -p understory_outline
     -p understory_presentation

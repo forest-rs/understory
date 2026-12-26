@@ -64,6 +64,11 @@ The focus is on clean separation of concerns, pluggable performance trade‑offs
   - Not a layout engine.
   - Upstream code (your layout system) decides sizes and positions and then updates this tree.
 
+- `understory_layer_tree`
+  - Retains compositing layers with ordered children, transforms, opacity, clips, and hit regions.
+  - Evaluates changes incrementally and keeps surface identity independent of layer lifetime.
+  - The host owns surface resources, scheduling, and presentation.
+
 - `understory_event_state`
   - Common event state managers for UI interactions: hover enter/leave transitions, focus path changes, transform‑aware click recognition, and drag tracking.
   - Each manager is a focused state machine that accepts pre‑computed information (root→target paths from `understory_responder`, pointer positions) and emits transition events.
@@ -179,6 +184,7 @@ For example, a canvas or DWG or DXF viewer can reuse the box and index layers wi
   - `understory_box_decoration/README.md` documents box decoration contours, shaped corners, fitted radii, and border/padding/content edge derivation.
   - `understory_anchor/README.md` documents anchored placement, multi-rect anchors, constraints, arrows, diagnostics, and hysteresis.
   - `understory_overlay/README.md` documents overlay lifecycle, modality, dismissal, focus scopes, and hover grace regions.
+  - `understory_layer_tree/README.md` demonstrates updating a group while reusing its surfaces.
   - `understory_box_tree/README.md` has usage, hit‑testing, and visible‑set examples.
   - `understory_responder/README.md` explains routing, capture, and how to integrate with a picker.
   - `understory_focus/README.md` covers focus navigation policies and adapters.

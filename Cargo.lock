@@ -644,6 +644,7 @@ dependencies = [
  "understory_focus",
  "understory_index",
  "understory_inspector",
+ "understory_layer_tree",
  "understory_motion",
  "understory_outline",
  "understory_overlay",
@@ -692,6 +693,13 @@ dependencies = [
  "understory_outline",
  "understory_selection",
  "understory_virtual_list",
+]
+
+[[package]]
+name = "understory_layer_tree"
+version = "0.1.0"
+dependencies = [
+ "kurbo",
 ]
 
 [[package]]

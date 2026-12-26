@@ -10,6 +10,7 @@ members = [
   "understory_property_expression",
   "understory_guide",
   "understory_index",
+  "understory_layer_tree",
   "understory_box_decoration",
   "understory_box_tree",
   "understory_focus",
@@ -77,6 +78,7 @@ understory_event_state = { version = "0.1.0", path = "understory_event_state", d
 understory_focus = { version = "0.1.0", path = "understory_focus", default-features = false }
 understory_guide = { version = "0.1.0", path = "understory_guide", default-features = false }
 understory_index = { version = "0.0.1", path = "understory_index", default-features = false }
+understory_layer_tree = { version = "0.1.0", path = "understory_layer_tree", default-features = false }
 understory_inspector = { version = "0.1.0", path = "understory_inspector", default-features = false }
 understory_motion = { version = "0.1.0", path = "understory_motion", default-features = false }
 understory_node_graph = { version = "0.1.0", path = "understory_node_graph", default-features = false }
