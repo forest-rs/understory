@@ -3,9 +3,7 @@
 
 //! Benchmarks for path-aware style matching.
 
-use criterion::{
-    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
-};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, black_box};
 use understory_property::{Property, PropertyMetadataBuilder, PropertyRegistry};
 use understory_style::{
     ClassId, MatchState, PartTag, PseudoClassId, Selector, SelectorCombinator, SelectorInputs,
@@ -539,5 +537,8 @@ fn bench_style_matching(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_style_matching);
-criterion_main!(benches);
+fn main() {
+    let mut c = Criterion::default().configure_from_args();
+    bench_style_matching(&mut c);
+    c.final_summary();
+}

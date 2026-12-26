@@ -9,9 +9,7 @@
 
 use core::time::Duration;
 use criterion::measurement::WallTime;
-use criterion::{
-    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, black_box, criterion_group, criterion_main,
-};
+use criterion::{BatchSize, BenchmarkGroup, BenchmarkId, Criterion, black_box};
 use kurbo::{Affine, Point, Rect, RoundedRect, RoundedRectRadii, Vec2};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -82,8 +80,11 @@ struct DumpNode {
     local_bounds: DumpRect,
     local_clip: Option<DumpRoundedRect>,
     local_transform: [f64; 6],
-    children: Vec<DumpNode>,
-    #[expect(dead_code)]
+    children: Vec<Self>,
+    #[expect(
+        dead_code,
+        reason = "the dump contains view IDs but the benchmark only uses geometry"
+    )]
     view_id: Option<String>,
 }
 
@@ -695,5 +696,8 @@ fn ui_box_tree(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, ui_box_tree);
-criterion_main!(benches);
+fn main() {
+    let mut c = Criterion::default().configure_from_args();
+    ui_box_tree(&mut c);
+    c.final_summary();
+}

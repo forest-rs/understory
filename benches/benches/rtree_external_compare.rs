@@ -1,9 +1,13 @@
 // Copyright 2025 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+//! Compare Understory and rstar R-tree construction and rectangle queries.
+
 #![cfg(feature = "compare_rstar")]
 
-use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
+mod support;
+
+use criterion::{BatchSize, Criterion, Throughput, black_box};
 use understory_index::{Aabb2D, Index};
 
 use rstar::primitives::Rectangle;
@@ -29,7 +33,7 @@ fn to_rstar_rects(v: &[Aabb2D<f64>]) -> Vec<Rectangle<[f64; 2]>> {
 
 fn bench_rtree_external_compare_f64(c: &mut Criterion) {
     let mut group = c.benchmark_group("rtree_external_compare_f64");
-    for &n in &[64usize, 128] {
+    for &n in &[64_usize, 128] {
         let rects = gen_grid_rects(n, 10.0);
         let aabb_query = Aabb2D::<f64>::from_xywh(100.0, 100.0, 400.0, 400.0);
         group.throughput(Throughput::Elements((n * n) as u64));
@@ -38,35 +42,27 @@ fn bench_rtree_external_compare_f64(c: &mut Criterion) {
             b.iter_batched(
                 Index::<f64, u32>::with_rtree,
                 |mut idx| {
-                    for (i, r) in rects.iter().copied().enumerate() {
-                        let _ = idx.insert(r, i as u32);
+                    for (r, id) in support::with_ids(&rects) {
+                        let _ = idx.insert(r, id);
                     }
                     let _ = idx.commit();
                     let hits: usize = idx.query_rect(aabb_query).count();
                     black_box(hits);
                 },
                 BatchSize::SmallInput,
-            )
+            );
         });
 
         group.bench_function(format!("understory_build_query_bulk_n{}", n), |b| {
             b.iter_batched(
-                || {
-                    let entries: Vec<_> = rects
-                        .iter()
-                        .copied()
-                        .enumerate()
-                        .map(|(i, r)| (r, i as u32))
-                        .collect();
-                    entries
-                },
+                || support::with_ids(&rects).collect::<Vec<_>>(),
                 |entries| {
                     let idx = Index::<f64, u32>::with_rtree_bulk(&entries);
                     let hits: usize = idx.query_rect(aabb_query).count();
                     black_box(hits);
                 },
                 BatchSize::SmallInput,
-            )
+            );
         });
 
         group.bench_function(format!("rstar_build_query_bulk_n{}", n), |b| {
@@ -82,11 +78,14 @@ fn bench_rtree_external_compare_f64(c: &mut Criterion) {
                     black_box(hits);
                 },
                 BatchSize::SmallInput,
-            )
+            );
         });
     }
     group.finish();
 }
 
-criterion_group!(benches, bench_rtree_external_compare_f64);
-criterion_main!(benches);
+fn main() {
+    let mut c = Criterion::default().configure_from_args();
+    bench_rtree_external_compare_f64(&mut c);
+    c.final_summary();
+}

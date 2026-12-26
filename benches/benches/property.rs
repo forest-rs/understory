@@ -3,7 +3,7 @@
 
 //! Benchmarks for `understory_property` + `understory_style`.
 
-use criterion::{BatchSize, BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, black_box};
 use std::sync::Once;
 use std::{string::String, vec::Vec};
 
@@ -56,9 +56,9 @@ fn bench_property(c: &mut Criterion) {
     PRINT_SIZES.call_once(|| {
         eprintln!(
             "sizes: PropertyStore<u32>={} Elem={} ErasedValue={}",
-            core::mem::size_of::<PropertyStore<u32>>(),
-            core::mem::size_of::<Elem>(),
-            core::mem::size_of::<understory_property::ErasedValue>(),
+            size_of::<PropertyStore<u32>>(),
+            size_of::<Elem>(),
+            size_of::<understory_property::ErasedValue>(),
         );
     });
 
@@ -93,14 +93,14 @@ fn bench_property(c: &mut Criterion) {
         let mut element = Elem::new(1, None);
         element.store.set_local(width, 100.0);
         let cx = ResolveCx::new(&registry, &theme, &expressions, NoResolveParentLookup);
-        b.iter(|| black_box(cx.get_value(&element, width, None)))
+        b.iter(|| black_box(cx.get_value(&element, width, None)));
     });
 
     group.bench_function("local_query_value", |b| {
         let mut element = Elem::new(1, None);
         element.store.set_local(width, 100.0);
         let cx = ResolveCx::new(&registry, &theme, &expressions, NoResolveParentLookup);
-        b.iter(|| black_box(cx.query(&element, width).try_value().unwrap()))
+        b.iter(|| black_box(cx.query(&element, width).try_value().unwrap()));
     });
 
     group.bench_function("animation", |b| {
@@ -108,19 +108,19 @@ fn bench_property(c: &mut Criterion) {
         element.store.set_local(width, 100.0);
         element.store.set_animation(width, 200.0);
         let cx = ResolveCx::new(&registry, &theme, &expressions, NoResolveParentLookup);
-        b.iter(|| black_box(cx.get_value(&element, width, None)))
+        b.iter(|| black_box(cx.get_value(&element, width, None)));
     });
 
     group.bench_function("style", |b| {
         let element = Elem::new(1, None);
         let cx = ResolveCx::new(&registry, &theme, &expressions, NoResolveParentLookup);
-        b.iter(|| black_box(cx.get_value(&element, width, Some((&style, style.root_state())))))
+        b.iter(|| black_box(cx.get_value(&element, width, Some((&style, style.root_state())))));
     });
 
     group.bench_function("default", |b| {
         let element = Elem::new(1, None);
         let cx = ResolveCx::new(&registry, &theme, &expressions, NoResolveParentLookup);
-        b.iter(|| black_box(cx.get_value(&element, width, None)))
+        b.iter(|| black_box(cx.get_value(&element, width, None)));
     });
 
     group.bench_function(BenchmarkId::new("inherited", chain_len), |b| {
@@ -134,7 +134,7 @@ fn bench_property(c: &mut Criterion) {
                     .map(|e| (e.property_store(), e.parent_key()))
             }),
         );
-        b.iter(|| black_box(cx.get_value(leaf, font_size, None)))
+        b.iter(|| black_box(cx.get_value(leaf, font_size, None)));
     });
 
     group.bench_function("resource_fallback", |b| {
@@ -147,7 +147,7 @@ fn bench_property(c: &mut Criterion) {
                     .try_value()
                     .unwrap(),
             )
-        })
+        });
     });
 
     group.finish();
@@ -171,7 +171,7 @@ fn bench_property(c: &mut Criterion) {
             &expressions_string,
             NoResolveParentLookup,
         );
-        b.iter(|| black_box(cx.get_value(&element, text, None)))
+        b.iter(|| black_box(cx.get_value(&element, text, None)));
     });
 
     group.bench_function("local_query_value", |b| {
@@ -185,7 +185,7 @@ fn bench_property(c: &mut Criterion) {
             &expressions_string,
             NoResolveParentLookup,
         );
-        b.iter(|| black_box(cx.query(&element, text).try_value().unwrap().len()))
+        b.iter(|| black_box(cx.query(&element, text).try_value().unwrap().len()));
     });
 
     group.finish();
@@ -201,7 +201,7 @@ fn bench_property(c: &mut Criterion) {
                 black_box(element);
             },
             BatchSize::SmallInput,
-        )
+        );
     });
 
     let mut registry_with_cb = PropertyRegistry::new();
@@ -220,7 +220,7 @@ fn bench_property(c: &mut Criterion) {
                 black_box(element);
             },
             BatchSize::SmallInput,
-        )
+        );
     });
 
     let mut registry_string = PropertyRegistry::new();
@@ -239,11 +239,14 @@ fn bench_property(c: &mut Criterion) {
                 black_box(element);
             },
             BatchSize::SmallInput,
-        )
+        );
     });
 
     group.finish();
 }
 
-criterion_group!(benches, bench_property);
-criterion_main!(benches);
+fn main() {
+    let mut c = Criterion::default().configure_from_args();
+    bench_property(&mut c);
+    c.final_summary();
+}
