@@ -5,7 +5,11 @@ use understory_timing::{TimerDuration, TimerInstant};
 
 use crate::{AnimatableValue, TimingFunction};
 
-/// Converts milliseconds to the shared timer duration unit.
+/// Converts milliseconds to nanoseconds, saturating at [`TimerDuration::MAX`].
+///
+/// Understory's shared timer aliases use host-selected units. Use this helper
+/// for [`crate::Spring`], [`crate::Decay`], and hosts whose clock uses
+/// nanoseconds. For other clocks, convert durations before sampling physics.
 #[must_use]
 pub const fn millis(value: u64) -> TimerDuration {
     value.saturating_mul(1_000_000)
