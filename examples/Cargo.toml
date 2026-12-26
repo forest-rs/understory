@@ -36,3 +36,6 @@ understory_timing.workspace = true
 understory_transcript = { workspace = true, features = ["std"] }
 understory_transition = { workspace = true, features = ["std"] }
 understory_virtual_list = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

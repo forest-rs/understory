@@ -32,8 +32,8 @@ enum Shape {
 impl PreciseHitTest for Shape {
     fn hit_test_local(&self, pt: Point, params: &HitParams) -> Option<HitScore> {
         match self {
-            Shape::Rect(r) => r.hit_test_local(pt, params),
-            Shape::Circle(c) => c.hit_test_local(pt, params),
+            Self::Rect(r) => r.hit_test_local(pt, params),
+            Self::Circle(c) => c.hit_test_local(pt, params),
         }
     }
 }
@@ -129,7 +129,7 @@ fn main() {
         let mut key_hits: Vec<KeyHit<NodeId>> = Vec::new();
         for (id, shape, local_pt) in precise_candidates {
             if let Some(score) = shape.hit_test_local(local_pt, &params) {
-                key_hits.push(understory_responder::adapters::hit2d::KeyHit {
+                key_hits.push(KeyHit {
                     key: id,
                     distance: score.distance,
                 });

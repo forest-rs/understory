@@ -1,6 +1,8 @@
 // Copyright 2026 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+//! Record an agent run with messages, tool calls, and process output.
+
 use understory_transcript::{
     AnnotationLevel, EntryBody, EntryStatus, MessageRole, NewEntry, ProcessStream, Timestamp,
     ToolOutcome, Transcript,

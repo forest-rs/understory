@@ -1,6 +1,8 @@
 // Copyright 2026 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+//! Display a transcript as a virtual list with variable entry heights.
+
 use understory_transcript::{
     AnnotationLevel, EntryBody, EntryKind, EntryStatus, MessageRole, NewEntry, ProcessStream,
     Timestamp, ToolOutcome, Transcript, TranscriptEntry,
