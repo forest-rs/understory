@@ -71,7 +71,8 @@ fn main() {
             HoverEvent::Enter(Node(1)),
             HoverEvent::Enter(Node(2)),
             HoverEvent::Enter(Node(3))
-        ]
+        ],
+        "initial hover enters the path from root to leaf"
     );
     assert_eq!(
         ev2,
@@ -79,6 +80,7 @@ fn main() {
             HoverEvent::Leave(Node(3)),
             HoverEvent::Leave(Node(2)),
             HoverEvent::Enter(Node(4))
-        ]
+        ],
+        "moving hover leaves the old branch before entering the new one"
     );
 }

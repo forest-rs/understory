@@ -39,9 +39,19 @@ fn main() {
         if offset != 0.0 {
             tree.set_transform(branch, Transform3d::from_translation(offset, 0.0, 0.0));
             tree.evaluate_into(&mut changes);
-            assert!(changes.content.is_empty());
-            assert!(!changes.transforms.contains(&star.index()));
-            assert_eq!(changes.transforms.len(), 7); // The branch and its six children.
+            assert!(
+                changes.content.is_empty(),
+                "moving a branch preserves its content"
+            );
+            assert!(
+                !changes.transforms.contains(&star.index()),
+                "the star is outside the moving branch"
+            );
+            assert_eq!(
+                changes.transforms.len(),
+                7,
+                "only the branch and its six children move"
+            );
         }
         for row in 0..4 {
             for col in 0..9 {

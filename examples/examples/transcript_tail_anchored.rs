@@ -1,6 +1,8 @@
 // Copyright 2026 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+//! Keep a transcript anchored at the tail as entries and their heights change.
+
 use understory_transcript::{MessageRole, NewEntry, Transcript, TranscriptEntry};
 use understory_virtual_list::{PrefixSumExtentModel, TailAnchoredExtentModel, VirtualList};
 

@@ -66,7 +66,8 @@ fn main() {
             FocusEvent::Enter(Node(1)),
             FocusEvent::Enter(Node(2)),
             FocusEvent::Enter(Node(3))
-        ]
+        ],
+        "initial focus enters the path from root to leaf"
     );
     assert_eq!(
         ev2,
@@ -74,6 +75,7 @@ fn main() {
             FocusEvent::Leave(Node(3)),
             FocusEvent::Leave(Node(2)),
             FocusEvent::Enter(Node(4))
-        ]
+        ],
+        "moving focus leaves the old branch before entering the new one"
     );
 }
