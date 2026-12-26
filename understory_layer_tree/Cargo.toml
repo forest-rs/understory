@@ -1,0 +1,27 @@
+[package]
+name = "understory_layer_tree"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Retained compositing layers with incremental evaluation, transforms, clipping, and hit testing."
+readme = "README.md"
+keywords = ["layers", "compositing", "graphics", "ui", "no-std"]
+categories = ["gui", "graphics", "no-std"]
+
+[features]
+default = ["libm"]
+libm = ["kurbo/libm"]
+std = ["kurbo/std"]
+
+[dependencies]
+kurbo.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+default-target = "x86_64-unknown-linux-gnu"
+targets = []
