@@ -1,9 +1,9 @@
 // Copyright 2026 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use criterion::{
-    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
-};
+//! Benchmark timeline construction, replacement, visible ranges, and edits.
+
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, black_box};
 use understory_timeline_model::{
     LaneId, SpanId, TimelineDoc, TimelineItemKey, TimelineLane, TimelineMarker, TimelineSpan,
 };
@@ -13,6 +13,12 @@ const SIZES: [usize; 2] = [10_000, 100_000];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct LabelId(u32);
+
+impl LabelId {
+    fn new(index: usize) -> Self {
+        Self(u32::try_from(index).expect("synthetic label index fits in u32"))
+    }
+}
 
 type TimelineParts = (
     Vec<TimelineLane<LabelId>>,
@@ -26,9 +32,7 @@ fn key(namespace: u64, index: usize) -> TimelineItemKey {
 
 fn lanes() -> Vec<TimelineLane<LabelId>> {
     (0..LANE_COUNT)
-        .map(|index| {
-            TimelineLane::from_label(LabelId(index as u32)).with_key(key(1_000_000, index))
-        })
+        .map(|index| TimelineLane::from_label(LabelId::new(index)).with_key(key(1_000_000, index)))
         .collect()
 }
 
@@ -39,14 +43,9 @@ fn spans(n: usize) -> Vec<TimelineSpan<LabelId>> {
         let start = index as f64 * 0.125;
         let duration = 0.05 + (index % 13) as f64 * 0.025;
         spans.push(
-            TimelineSpan::from_label(
-                LabelId((index % 4_096) as u32),
-                start,
-                start + duration,
-                lane,
-            )
-            .with_key(key(2_000_000, index))
-            .with_depth(index % 6),
+            TimelineSpan::from_label(LabelId::new(index % 4_096), start, start + duration, lane)
+                .with_key(key(2_000_000, index))
+                .with_depth(index % 6),
         );
     }
     spans
@@ -58,7 +57,7 @@ fn markers(n: usize) -> Vec<TimelineMarker<LabelId>> {
     for index in 0..marker_count {
         let time = index as f64 * 2.0;
         markers.push(
-            TimelineMarker::global_from_label(LabelId((index % 512) as u32), time)
+            TimelineMarker::global_from_label(LabelId::new(index % 512), time)
                 .with_key(key(3_000_000, index)),
         );
     }
@@ -164,5 +163,8 @@ fn timeline_model(c: &mut Criterion) {
     bench_edit_cycle(c);
 }
 
-criterion_group!(benches, timeline_model);
-criterion_main!(benches);
+fn main() {
+    let mut c = Criterion::default().configure_from_args();
+    timeline_model(&mut c);
+    c.final_summary();
+}

@@ -1,7 +1,9 @@
 // Copyright 2026 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use criterion::{BatchSize, BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+//! Benchmark outline rebuilds, inspector navigation, and tree mutations.
+
+use criterion::{BatchSize, BenchmarkId, Criterion, black_box};
 use understory_inspector::{Inspector, InspectorConfig, InspectorModel};
 use understory_outline::{ExpansionState, Outline, OutlineModel};
 
@@ -295,10 +297,10 @@ fn bench_inspector_mutation_cycle(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    bench_outline_rebuild,
-    bench_inspector_navigation,
-    bench_inspector_mutation_cycle
-);
-criterion_main!(benches);
+fn main() {
+    let mut c = Criterion::default().configure_from_args();
+    bench_outline_rebuild(&mut c);
+    bench_inspector_navigation(&mut c);
+    bench_inspector_mutation_cycle(&mut c);
+    c.final_summary();
+}

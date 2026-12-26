@@ -1,7 +1,11 @@
 // Copyright 2025 the Understory Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+//! Measure spatial index commits with no changes, one update, or every entry dirty.
+
+mod support;
+
+use criterion::{BenchmarkId, Criterion, Throughput, black_box};
 use understory_index::{Aabb2D, Backend, Index, IndexGeneric, Key};
 
 const SPARSE_DIRTY_SIZES: [usize; 3] = [1_024, 16_384, 65_536];
@@ -43,8 +47,8 @@ where
     let mut idx = make_index();
     let mut keys = Vec::with_capacity(rects.len());
     idx.reserve(rects.len());
-    for (i, rect) in rects.iter().copied().enumerate() {
-        keys.push(idx.insert(rect, i as u32));
+    for (rect, id) in support::with_ids(rects) {
+        keys.push(idx.insert(rect, id));
     }
     let _ = idx.commit();
     (idx, keys)
@@ -168,5 +172,8 @@ fn index_commit_dirty(c: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, index_commit_dirty);
-criterion_main!(benches);
+fn main() {
+    let mut c = Criterion::default().configure_from_args();
+    index_commit_dirty(&mut c);
+    c.final_summary();
+}
