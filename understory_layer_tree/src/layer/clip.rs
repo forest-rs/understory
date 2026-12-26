@@ -3,7 +3,16 @@
 
 //! Clip shape types for layer clipping.
 
-/// A shape used to clip a layer's content and descendants.
+/// A filled shape in the layer's local coordinates.
+///
+/// The clip applies to both the layer's content and its descendants. A
+/// presenter applies the layer's world transform to the shape. Hit testing
+/// maps the query point back into that same local space.
+///
+/// Both variants map directly to filled rectangle and rounded rectangle
+/// clips in Imaging. Paths and stroked outlines in a surface recording
+/// affect its drawing only. They do not constrain descendant layers or
+/// participate in layer hit testing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClipShape {
     /// An axis-aligned rectangle.

@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 //! Queue directly edited slots. Only inherited channels expand at evaluation.
+//!
+//! The parent links already describe every inheritance dependency. Recording
+//! those edges again in a general invalidation graph would require keeping the
+//! two structures in sync on every move. Instead, the queues identify roots
+//! and the current preorder supplies all their descendants, parent first.
+//! Reparenting marks both inherited channels. Dependencies between unrelated
+//! layers, such as consumers of a shared resource, belong to the host.
 
 use alloc::vec::Vec;
 use core::ops::Range;
