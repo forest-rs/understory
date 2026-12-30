@@ -57,11 +57,12 @@ precedence order.
 - `clear_local(property)` - clear the ordinary Local source slot
 - `set_animation(property, value)` - set an animation value (raw)
 - `get_effective_local(property, registry)` - Animation → Local → default
-- `set_local_notifying(property, value, registry)` - validate, coerce, and
-  set a local value; return dirty channels when the effective local value
-  changes
-- `try_set_local_notifying(property, value, registry)` - fallible variant
-  that reports [`ValidationError`] instead of panicking on invalid values
+- [`DependencyObjectExt::set_local_notifying`] validates and coerces the
+  input, writes it and returns [`LocalChange`]
+- [`DependencyObjectExt::try_set_local_notifying`] returns a [`ValidationError`]
+  for a rejected value instead of panicking
+- [`DependencyObjectExt::clear_local_notifying`] removes an ordinary local
+  override and returns [`LocalChange`]
 - `set_local_erased_with_source_checked(id, value, source, registry)` -
   checked runtime/adapter entry point for a type-erased local write; reports
   [`ErasedWriteError`] on type mismatch or validation rejection
@@ -222,12 +223,20 @@ should keep desired values themselves.
 
 ## Invalidation Integration
 
-This crate does not own an invalidation graph or scheduler. Metadata stores
-the [`invalidation::ChannelSet`] affected by each property, and notifying
-helpers return that set when a write changes the effective local value.
+The host owns the invalidation graph and schedules work. Typed local
+writes and clears report [`LocalChange`]. When a host resolves styles,
+inheritance or dynamic dependencies, use [`LocalChange::cascade_channels`].
+`None` means the edit needs no work. `Some` with an empty channel set
+still gives the host a chance to wake readers of that property.
 
-Treat the returned channels as dirty roots for your application-level
-invalidation coordinator:
+**Migration.** The typed notifying setters and clears on
+[`DependencyObjectExt`], including the source-specific variants, now
+return [`LocalChange`] in place of [`invalidation::ChannelSet`]. Call
+[`LocalChange::notified_channels`] on the result (after `?` for a fallible
+write) to retain the former behavior. Erased writes, bulk clears,
+animation clears and re-coercion keep their channel-only results.
+
+Route the resulting channels through the host's invalidation tracker.
 
 - Use [`invalidation::InvalidationTracker::mark_with`] when property changes
   should follow graph dependencies, channel cascades, or cross-channel

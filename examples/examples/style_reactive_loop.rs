@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use invalidation::{Channel, ChannelSet};
 use understory_property::{
-    DependencyObject, DependencyObjectExt, ErasedValue, LocalValueSource, Property, PropertyId,
-    PropertyMetadataBuilder, PropertyRegistry, PropertyStore,
+    DependencyObject, DependencyObjectExt, ErasedValue, LocalChange, LocalValueSource, Property,
+    PropertyId, PropertyMetadataBuilder, PropertyRegistry, PropertyStore,
 };
 use understory_property_binding::{
     BindingHost, BindingSet, BindingWrite, EndpointKey, PropertyEndpoint,
@@ -244,31 +244,26 @@ impl Host {
         endpoint: PropertyEndpoint<ElementId, T>,
         value: T,
         source: LocalValueSource,
-    ) -> (bool, ChannelSet)
+    ) -> BindingWrite
     where
         T: Clone + PartialEq + 'static,
     {
         let property = endpoint.property();
-        let changed = {
-            let registry = &self.registry;
-            let element = self
-                .elements
-                .get_mut(&endpoint.owner())
-                .expect("example element exists");
-            let old_effective = element.get_effective_local(property, registry);
-            element.set_local_with_source_notifying(property, value, source, registry);
-            let new_effective = element.get_effective_local(property, registry);
-            old_effective != new_effective
-        };
+        let change = self
+            .elements
+            .get_mut(&endpoint.owner())
+            .expect("example element exists")
+            .set_local_with_source_notifying(property, value, source, &self.registry);
 
-        if changed {
-            let channels =
-                self.dirty
-                    .mark_property_changed(property.id(), &self.registry, &self.expressions);
-            (true, channels)
-        } else {
-            (false, ChannelSet::empty())
+        if change == LocalChange::Unchanged {
+            return BindingWrite::unchanged();
         }
+        // A default-valued override can affect style expressions. Only a
+        // changed local value affects the endpoint returned by get_erased.
+        let channels =
+            self.dirty
+                .mark_property_changed(property.id(), &self.registry, &self.expressions);
+        BindingWrite::new(matches!(change, LocalChange::ValueChanged(_)), channels)
     }
 
     fn set_animation<T>(&mut self, owner: ElementId, property: Property<T>, value: T) -> ChannelSet
@@ -324,8 +319,7 @@ impl BindingHost<ElementId, LocalValueSource> for Host {
             return BindingWrite::unchanged();
         };
         let target = PropertyEndpoint::new(endpoint.owner(), self.props.scale);
-        let (changed, channels) = self.set_local_source(target, value, source);
-        BindingWrite::new(changed, channels)
+        self.set_local_source(target, value, source)
     }
 }
 

@@ -196,8 +196,8 @@ fn bench_property(c: &mut Criterion) {
         b.iter_batched(
             || Elem::new(1, None),
             |mut element| {
-                let channels = element.set_local_notifying(width, 123.0_f64, &registry);
-                black_box(channels);
+                let change = element.set_local_notifying(width, 123.0_f64, &registry);
+                black_box(change);
                 black_box(element);
             },
             BatchSize::SmallInput,
@@ -215,8 +215,8 @@ fn bench_property(c: &mut Criterion) {
         b.iter_batched(
             || Elem::new(1, None),
             |mut element| {
-                let channels = element.set_local_notifying(width_cb, 123.0_f64, &registry_with_cb);
-                black_box(channels);
+                let change = element.set_local_notifying(width_cb, 123.0_f64, &registry_with_cb);
+                black_box(change);
                 black_box(element);
             },
             BatchSize::SmallInput,
@@ -230,12 +230,12 @@ fn bench_property(c: &mut Criterion) {
         b.iter_batched(
             || Elem::new(1, None),
             |mut element| {
-                let channels = element.set_local_notifying(
+                let change = element.set_local_notifying(
                     text,
                     String::from("hello world"),
                     &registry_string,
                 );
-                black_box(channels);
+                black_box(change);
                 black_box(element);
             },
             BatchSize::SmallInput,
