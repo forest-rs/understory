@@ -52,7 +52,7 @@ color = { version = "0.3.3", default-features = false }
 hashbrown = { version = "0.17.0", default-features = false, features = [
   "default-hasher",
 ] }
-invalidation = "0.2.0"
+invalidation = "0.3.2"
 # Kurbo supports no_std via its `libm` feature. Disable default features here and
 # let member crates opt into `std` or `libm` explicitly via their own features.
 kurbo = { version = "0.13.0", default-features = false }
