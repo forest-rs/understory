@@ -212,6 +212,9 @@
 //! `None` means the edit needs no work. `Some` with an empty channel set
 //! still gives the host a chance to wake readers of that property.
 //!
+//! [`ReadDependencies`] records which inputs each phase observed. Hosts
+//! can query both the readers of a changed input and the inputs of a reader.
+//!
 //! **Migration.** The typed notifying setters and clears on
 //! [`DependencyObjectExt`], including the source-specific variants, now
 //! return [`LocalChange`] in place of [`invalidation::ChannelSet`]. Call
@@ -289,6 +292,7 @@ mod coerce;
 mod id;
 mod metadata;
 mod object;
+mod reads;
 mod registry;
 mod store;
 mod value;
@@ -303,6 +307,7 @@ pub use object::{
     DependencyObject, DependencyObjectExt, LocalChange, ParentLookup, walk_inherited,
     walk_inherited_ref,
 };
+pub use reads::ReadDependencies;
 pub use registry::{PropertyRegistration, PropertyRegistry};
 pub use store::{ErasedTypeMismatch, ErasedWriteError, LocalValueSource, PropertyStore};
 pub use value::ErasedValue;

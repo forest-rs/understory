@@ -229,6 +229,9 @@ inheritance or dynamic dependencies, use [`LocalChange::cascade_channels`].
 `None` means the edit needs no work. `Some` with an empty channel set
 still gives the host a chance to wake readers of that property.
 
+[`ReadDependencies`] records which inputs each phase observed. Hosts
+can query both the readers of a changed input and the inputs of a reader.
+
 **Migration.** The typed notifying setters and clears on
 [`DependencyObjectExt`], including the source-specific variants, now
 return [`LocalChange`] in place of [`invalidation::ChannelSet`]. Call
