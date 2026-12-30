@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use invalidation::{Channel, ChannelSet};
 use understory_property::{
-    DependencyObject, DependencyObjectExt, ErasedValue, LocalValueSource, Property,
+    DependencyObject, DependencyObjectExt, ErasedValue, LocalChange, LocalValueSource, Property,
     PropertyMetadataBuilder, PropertyRegistry, PropertyStore,
 };
 use understory_property_binding::{
@@ -131,6 +131,7 @@ impl Host {
             .get_mut(&endpoint.owner())
             .expect("example element should exist")
             .clear_local_notifying(endpoint.property(), registry)
+            .notified_channels()
     }
 
     fn clear_template_bindings_for(&mut self, owner: ElementId) -> ChannelSet {
@@ -203,11 +204,11 @@ impl BindingHost<ElementId, LocalValueSource> for Host {
             return BindingWrite::unchanged();
         };
 
-        let old_effective = element.get_effective_local(width, registry);
-        let channels = element.set_local_with_source_notifying(width, value, source, registry);
-        let new_effective = element.get_effective_local(width, registry);
-
-        BindingWrite::new(old_effective != new_effective, channels)
+        match element.set_local_with_source_notifying(width, value, source, registry) {
+            LocalChange::ValueChanged(channels) => BindingWrite::changed(channels),
+            // This host resolves only local values and the registry default.
+            LocalChange::Unchanged | LocalChange::FallbackChanged(_) => BindingWrite::unchanged(),
+        }
     }
 }
 

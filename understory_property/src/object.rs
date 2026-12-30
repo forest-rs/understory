@@ -14,6 +14,81 @@ use crate::metadata::ValidationError;
 use crate::registry::PropertyRegistry;
 use crate::store::{LocalValueSource, PropertyStore};
 
+/// Effect of a typed local edit on a registered property.
+///
+/// Hosts tracking additional readers must distinguish a change to a property
+/// with no default channels from an unchanged value. The store compares
+/// animation, local layers and the registry default. Only the host can
+/// resolve additional layers such as styles or inheritance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalChange {
+    /// No change visible through the winning layer, including masked edits.
+    Unchanged,
+    /// The effective local value changed. The metadata callback ran if present.
+    /// The affected channel set can be empty.
+    ValueChanged(ChannelSet),
+    /// An override equal to the registry default began or ceased to mask
+    /// the host's fallback. No metadata callback ran. Hosts with a cascade
+    /// may need to invalidate the property's channels and additional readers.
+    FallbackChanged(ChannelSet),
+}
+
+impl LocalChange {
+    /// Returns the channels a host with styles or inheritance should consider.
+    ///
+    /// `None` means no work. For `Some`, check dynamic readers even if
+    /// the property has no default channels. The host schedules that work.
+    #[must_use]
+    pub fn cascade_channels(self) -> Option<ChannelSet> {
+        match self {
+            Self::Unchanged => None,
+            Self::ValueChanged(channels) | Self::FallbackChanged(channels) => Some(channels),
+        }
+    }
+
+    /// Returns the metadata channels for an effective local value change.
+    ///
+    /// This preserves the previous channel-only result of the notifying
+    /// methods. A host that resolves styles or tracks additional readers
+    /// should use [`Self::cascade_channels`] instead.
+    #[must_use]
+    pub fn notified_channels(self) -> ChannelSet {
+        match self {
+            Self::ValueChanged(channels) => channels,
+            Self::Unchanged | Self::FallbackChanged(_) => ChannelSet::empty(),
+        }
+    }
+}
+
+fn local_override<K: Copy + Eq, T: Clone + 'static>(
+    store: &PropertyStore<K>,
+    property: Property<T>,
+) -> Option<&T> {
+    store
+        .get_animation(property)
+        .or_else(|| store.get_local(property))
+}
+
+fn report_local_change<T: Clone + PartialEq + 'static>(
+    metadata: Option<&crate::PropertyMetadata<T>>,
+    before: Option<&T>,
+    after: Option<&T>,
+) -> LocalChange {
+    let Some(metadata) = metadata else {
+        return LocalChange::Unchanged;
+    };
+    let old = before.unwrap_or_else(|| metadata.default_value());
+    let new = after.unwrap_or_else(|| metadata.default_value());
+    if old != new {
+        metadata.on_changed(Some(old), new);
+        LocalChange::ValueChanged(metadata.affects_channels())
+    } else if before.is_some() != after.is_some() {
+        LocalChange::FallbackChanged(metadata.affects_channels())
+    } else {
+        LocalChange::Unchanged
+    }
+}
+
 /// A lookup mechanism for walking parent chains for inheritance.
 ///
 /// Given an object key, returns its [`PropertyStore`] and its parent key.
@@ -358,37 +433,10 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
 
     /// Sets the local value with validation, coercion, and callbacks.
     ///
-    /// This is the "blessed" API for setting property values. It:
-    /// 1. Validates the raw value using the property's validate callback (if
-    ///    any); an invalid value **panics** (use
-    ///    [`try_set_local_notifying`](Self::try_set_local_notifying) to get a
-    ///    [`ValidationError`] instead)
-    /// 2. Coerces the value using the property's coerce callback (if any),
-    ///    with read access to this object's other effective property values
-    ///    via [`CoerceContext`](crate::CoerceContext)
-    /// 3. Stores the value at the local layer
-    /// 4. Computes the new effective local value (`Animation -> Local -> default`)
-    /// 5. Calls the property's changed callback if that effective local value changed
-    /// 6. Returns affected channels only when the effective local value changed
-    ///
-    /// This helper does **not** consult inheritance or style layers; it only
-    /// reasons about the same effective-local resolution used by
-    /// [`DependencyObjectExt::get_effective_local`].
-    ///
-    /// `T` must implement [`PartialEq`] so no-op effective changes can be
-    /// suppressed reliably.
-    ///
-    /// The caller is responsible for routing dirty channels into its
-    /// invalidation coordinator. Use `mark_with` when property changes should
-    /// follow graph dependencies, channel cascades, or cross-channel edges; use
-    /// `mark` only for deliberately local channels.
-    ///
-    /// ```ignore
-    /// let channels = element.set_local_notifying(width, 100.0, &registry);
-    /// for channel in channels {
-    ///     tracker.mark_with(element.key(), channel, &LazyPolicy);
-    /// }
-    /// ```
+    /// Validates and coerces the input, then writes [`LocalValueSource::Local`].
+    /// The changed callback runs only when the effective local value changes.
+    /// The returned [`LocalChange`] also reports when a default-valued override
+    /// starts masking a possible style or inherited value.
     ///
     /// # Example
     ///
@@ -420,14 +468,12 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
     ///
     /// let mut element = Element { key: 1, parent: None, store: PropertyStore::new(1) };
     ///
-    /// // Set value - stores it and returns affected channels because the
-    /// // effective local value changed from the default.
-    /// let channels = element.set_local_notifying(width, 10.0, &registry);
+    /// let change = element.set_local_notifying(width, 10.0, &registry);
+    /// assert!(change.notified_channels().contains(LAYOUT));
+    /// assert_eq!(change.cascade_channels(), Some(LAYOUT.into_set()));
     ///
-    /// assert_eq!(element.property_store().get_local(width), Some(&10.0));
-    ///
-    /// // Caller marks dirty
-    /// assert!(channels.contains(LAYOUT));
+    /// let repeat = element.set_local_notifying(width, 10.0, &registry);
+    /// assert_eq!(repeat.cascade_channels(), None);
     /// ```
     ///
     /// # Panics
@@ -438,14 +484,8 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
         property: Property<T>,
         value: T,
         registry: &PropertyRegistry,
-    ) -> ChannelSet {
-        match self.try_set_local_notifying(property, value, registry) {
-            Ok(channels) => channels,
-            Err(err) => panic!(
-                "Value for property '{}' was rejected by its validate callback",
-                registry.name(err.property).unwrap_or("<unregistered>")
-            ),
-        }
+    ) -> LocalChange {
+        self.set_local_with_source_notifying(property, value, LocalValueSource::Local, registry)
     }
 
     /// Fallible variant of [`set_local_notifying`](Self::set_local_notifying).
@@ -459,33 +499,8 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
         property: Property<T>,
         value: T,
         registry: &PropertyRegistry,
-    ) -> Result<ChannelSet, ValidationError<T>> {
-        let metadata = registry.get_metadata(property);
-        let old_effective = metadata.map(|_| {
-            self.property_store()
-                .get_effective_local(property, registry)
-        });
-
-        // 1. Validate the raw value, then coerce it (with context).
-        let value = self
-            .property_store()
-            .validate_and_coerce(property, value, registry)?;
-
-        // 2. Store the value
-        self.property_store_mut().set_local(property, value);
-
-        // 3. Notify only when the effective local value changed.
-        if let Some((m, old_effective)) = metadata.zip(old_effective) {
-            let new_effective = self
-                .property_store()
-                .get_effective_local(property, registry);
-            if old_effective != new_effective {
-                m.on_changed(Some(&old_effective), &new_effective);
-                return Ok(m.affects_channels());
-            }
-        }
-
-        Ok(ChannelSet::empty())
+    ) -> Result<LocalChange, ValidationError<T>> {
+        self.try_set_local_with_source_notifying(property, value, LocalValueSource::Local, registry)
     }
 
     /// Writes a value into the slot for `source`.
@@ -507,12 +522,9 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
 
     /// Sets the source-tagged value with validation, coercion, and notification.
     ///
-    /// Mirrors [`DependencyObjectExt::set_local_notifying`]: validates the raw
-    /// value, coerces it, writes it to `source`'s slot, then fires the changed
-    /// callback and returns affected channels only if the effective local
-    /// value actually changed. A write that lands in a slot shadowed by a
-    /// higher-precedence source returns an empty `ChannelSet` (the effective
-    /// value didn't move).
+    /// Like [`Self::set_local_notifying`], but writes the specified source.
+    /// A higher-precedence value can mask the write. In that case the slot
+    /// is still updated and the result is [`LocalChange::Unchanged`].
     ///
     /// # Panics
     ///
@@ -526,9 +538,9 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
         value: T,
         source: LocalValueSource,
         registry: &PropertyRegistry,
-    ) -> ChannelSet {
+    ) -> LocalChange {
         match self.try_set_local_with_source_notifying(property, value, source, registry) {
-            Ok(channels) => channels,
+            Ok(change) => change,
             Err(err) => panic!(
                 "Value for property '{}' was rejected by its validate callback",
                 registry.name(err.property).unwrap_or("<unregistered>")
@@ -548,31 +560,18 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
         value: T,
         source: LocalValueSource,
         registry: &PropertyRegistry,
-    ) -> Result<ChannelSet, ValidationError<T>> {
-        let metadata = registry.get_metadata(property);
-        let old_effective = metadata.map(|_| {
-            self.property_store()
-                .get_effective_local(property, registry)
-        });
-
+    ) -> Result<LocalChange, ValidationError<T>> {
         let value = self
             .property_store()
             .validate_and_coerce(property, value, registry)?;
-
+        let before = local_override(self.property_store(), property).cloned();
         self.property_store_mut()
             .set_local_with_source(property, value, source);
-
-        if let Some((m, old_effective)) = metadata.zip(old_effective) {
-            let new_effective = self
-                .property_store()
-                .get_effective_local(property, registry);
-            if old_effective != new_effective {
-                m.on_changed(Some(&old_effective), &new_effective);
-                return Ok(m.affects_channels());
-            }
-        }
-
-        Ok(ChannelSet::empty())
+        Ok(report_local_change(
+            registry.get_metadata(property),
+            before.as_ref(),
+            local_override(self.property_store(), property),
+        ))
     }
 
     /// Re-runs coercion on `property`'s stored values and notifies if the
@@ -782,40 +781,14 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
     /// with notification, use
     /// [`clear_local_at_source_notifying`](Self::clear_local_at_source_notifying).
     ///
-    /// Compares the effective local value (`Animation -> winning local layer ->
-    /// default`) before and after the clear and only returns dirty channels +
-    /// fires the `on_changed` callback when that observable value moved.
+    /// Removing the last override can reveal a style or inherited value.
+    /// A missing slot returns [`LocalChange::Unchanged`].
     fn clear_local_notifying<T: Clone + PartialEq + 'static>(
         &mut self,
         property: Property<T>,
         registry: &PropertyRegistry,
-    ) -> ChannelSet {
-        if !self
-            .property_store()
-            .has_local_at_source(property, LocalValueSource::Local)
-        {
-            return ChannelSet::empty();
-        }
-
-        let metadata = registry.get_metadata(property);
-        let old_effective = metadata.map(|_| {
-            self.property_store()
-                .get_effective_local(property, registry)
-        });
-
-        self.property_store_mut().clear_local(property);
-
-        if let Some((m, old_effective)) = metadata.zip(old_effective) {
-            let new_effective = self
-                .property_store()
-                .get_effective_local(property, registry);
-            if old_effective != new_effective {
-                m.on_changed(Some(&old_effective), &new_effective);
-                return m.affects_channels();
-            }
-        }
-
-        ChannelSet::empty()
+    ) -> LocalChange {
+        self.clear_local_at_source_notifying(property, LocalValueSource::Local, registry)
     }
 
     /// Clears the [`LocalValueSource::Local`] slot for a type-erased property id
@@ -838,47 +811,27 @@ pub trait DependencyObjectExt<K: Copy + Eq>: DependencyObject<K> {
     /// Clears the value at `source` for `property` and notifies if the
     /// effective value changed.
     ///
-    /// Mirrors [`clear_local_notifying`](Self::clear_local_notifying) but
-    /// targets an arbitrary local-layer source. Compares effective values
-    /// (`Animation -> winning local layer -> default`) before and after the
-    /// clear and only returns dirty channels + fires the `on_changed` callback
-    /// when that observable value moved.
-    ///
-    /// Clearing a slot that isn't currently winning (e.g. clearing
-    /// `TemplateBinding` while `Local` shadows it) is correctly reported as
-    /// a no-op: empty channels, no callback. Clearing a slot whose value
-    /// happens to equal the next-lower source's value is also a no-op
-    /// (effective didn't actually move).
+    /// Like [`Self::clear_local_notifying`], but clears the specified source.
+    /// Removing a masked slot or revealing an equal lower-priority override
+    /// returns [`LocalChange::Unchanged`]. Removing the last override when
+    /// it equals the registry default returns [`LocalChange::FallbackChanged`].
     fn clear_local_at_source_notifying<T: Clone + PartialEq + 'static>(
         &mut self,
         property: Property<T>,
         source: LocalValueSource,
         registry: &PropertyRegistry,
-    ) -> ChannelSet {
+    ) -> LocalChange {
         if !self.property_store().has_local_at_source(property, source) {
-            return ChannelSet::empty();
+            return LocalChange::Unchanged;
         }
-
-        let metadata = registry.get_metadata(property);
-        let old_effective = metadata.map(|_| {
-            self.property_store()
-                .get_effective_local(property, registry)
-        });
-
+        let before = local_override(self.property_store(), property).cloned();
         self.property_store_mut()
             .clear_local_at_source(property, source);
-
-        if let Some((m, old_effective)) = metadata.zip(old_effective) {
-            let new_effective = self
-                .property_store()
-                .get_effective_local(property, registry);
-            if old_effective != new_effective {
-                m.on_changed(Some(&old_effective), &new_effective);
-                return m.affects_channels();
-            }
-        }
-
-        ChannelSet::empty()
+        report_local_change(
+            registry.get_metadata(property),
+            before.as_ref(),
+            local_override(self.property_store(), property),
+        )
     }
 
     /// Clears a source slot for a type-erased property id and returns affected channels.
@@ -1203,6 +1156,107 @@ mod tests {
     }
 
     #[test]
+    fn reports_changes_without_default_channels() {
+        let mut registry = PropertyRegistry::new();
+        let signal = registry.register(
+            "Signal",
+            PropertyMetadataBuilder::new(0_i32)
+                .validate(|value| *value >= 0)
+                .coerce(|value| value.min(10))
+                .build(),
+        );
+        let mut element = TestElement::new(1, None);
+        let changed = LocalChange::ValueChanged(ChannelSet::empty());
+        assert_eq!(changed.cascade_channels(), Some(ChannelSet::empty()));
+        assert_eq!(LocalChange::Unchanged.cascade_channels(), None);
+        assert_eq!(
+            element
+                .try_set_local_notifying(signal, 11, &registry)
+                .unwrap(),
+            changed
+        );
+        assert_eq!(
+            element
+                .try_set_local_notifying(signal, 12, &registry)
+                .unwrap(),
+            LocalChange::Unchanged
+        );
+        assert!(
+            element
+                .try_set_local_notifying(signal, -1, &registry)
+                .is_err()
+        );
+        assert_eq!(element.get_local_value(signal), Some(&10));
+        assert_eq!(element.clear_local_notifying(signal, &registry), changed);
+        assert_eq!(
+            element.clear_local_notifying(signal, &registry),
+            LocalChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn reports_fallback_visibility_and_ignores_masked_edits() {
+        let (registry, width) = setup_registry();
+        let mut element = TestElement::new(1, None);
+        let fallback = LocalChange::FallbackChanged(ChannelSet::empty());
+        assert_eq!(fallback.cascade_channels(), Some(ChannelSet::empty()));
+        assert_eq!(
+            element
+                .try_set_local_notifying(width, 0., &registry)
+                .unwrap(),
+            fallback
+        );
+        assert_eq!(
+            element
+                .try_set_local_notifying(width, 0., &registry)
+                .unwrap(),
+            LocalChange::Unchanged
+        );
+        assert_eq!(element.clear_local_notifying(width, &registry), fallback);
+        element.set_animation(width, 1.);
+        assert_eq!(
+            element
+                .try_set_local_notifying(width, 2., &registry)
+                .unwrap(),
+            LocalChange::Unchanged
+        );
+        assert_eq!(
+            element.clear_local_notifying(width, &registry),
+            LocalChange::Unchanged
+        );
+    }
+
+    #[test]
+    fn only_the_first_and_last_default_valued_slots_change_fallback_visibility() {
+        let mut registry = PropertyRegistry::new();
+        let opacity = registry.register(
+            "Opacity",
+            PropertyMetadataBuilder::new(1.0_f64)
+                .on_changed(|_, _| panic!("the effective local value stayed at the default"))
+                .build(),
+        );
+        let mut element = TestElement::new(1, None);
+        let source = LocalValueSource::TemplateDefault;
+        let fallback = LocalChange::FallbackChanged(ChannelSet::empty());
+        assert_eq!(
+            element.set_local_with_source_notifying(opacity, 1., source, &registry),
+            fallback
+        );
+        assert_eq!(
+            element.set_local_notifying(opacity, 1., &registry),
+            LocalChange::Unchanged
+        );
+        assert_eq!(
+            element.clear_local_notifying(opacity, &registry),
+            LocalChange::Unchanged
+        );
+        assert_eq!(
+            element.clear_local_at_source_notifying(opacity, source, &registry),
+            fallback
+        );
+    }
+
+    #[test]
     fn ext_set_local_notifying() {
         use invalidation::Channel;
 
@@ -1219,13 +1273,13 @@ mod tests {
 
         let mut element = TestElement::new(1, None);
 
-        let channels = element.set_local_notifying(width, 10.0, &registry);
+        let change = element.set_local_notifying(width, 10.0, &registry);
 
         // Value was stored
         assert_eq!(element.get_local_value(width), Some(&10.0));
 
         // Returns affected channels
-        assert!(channels.contains(LAYOUT));
+        assert_eq!(change, LocalChange::ValueChanged(LAYOUT.into_set()));
     }
 
     #[test]
@@ -1259,13 +1313,13 @@ mod tests {
         let mut element = TestElement::new(1, None);
 
         let first = element.set_local_notifying(width, 10.0, &registry);
-        assert!(first.is_empty());
+        assert_eq!(first, LocalChange::ValueChanged(ChannelSet::empty()));
         assert_eq!(callback_count.load(Ordering::Relaxed), 1);
         assert_eq!(f64::from_bits(last_old.load(Ordering::Relaxed)), 0.0);
         assert_eq!(f64::from_bits(last_new.load(Ordering::Relaxed)), 10.0);
 
         let second = element.set_local_notifying(width, 10.0, &registry);
-        assert!(second.is_empty());
+        assert_eq!(second, LocalChange::Unchanged);
         assert_eq!(callback_count.load(Ordering::Relaxed), 1);
         assert_eq!(f64::from_bits(last_old.load(Ordering::Relaxed)), 0.0);
         assert_eq!(f64::from_bits(last_new.load(Ordering::Relaxed)), 10.0);
@@ -1295,9 +1349,9 @@ mod tests {
         let mut element = TestElement::new(1, None);
         element.set_animation(width, 50.0);
 
-        let channels = element.set_local_notifying(width, 10.0, &registry);
+        let change = element.set_local_notifying(width, 10.0, &registry);
 
-        assert!(channels.is_empty());
+        assert_eq!(change, LocalChange::Unchanged);
         assert_eq!(callback_count.load(Ordering::Relaxed), 0);
         assert_eq!(element.get_local_value(width), Some(&10.0));
         assert_eq!(element.get_effective_local(width, &registry), 50.0);
@@ -1338,9 +1392,9 @@ mod tests {
         let mut element = TestElement::new(1, None);
         element.set_local(width, 10.0);
 
-        let channels = element.clear_local_notifying(width, &registry);
+        let change = element.clear_local_notifying(width, &registry);
 
-        assert!(channels.contains(LAYOUT));
+        assert_eq!(change, LocalChange::ValueChanged(LAYOUT.into_set()));
         assert!(element.get_local_value(width).is_none());
         assert_eq!(element.get_effective_local(width, &registry), 0.0);
         assert_eq!(callback_count.load(Ordering::Relaxed), 1);
@@ -1373,9 +1427,9 @@ mod tests {
         element.set_animation(width, 50.0);
         element.set_local(width, 10.0);
 
-        let channels = element.clear_local_notifying(width, &registry);
+        let change = element.clear_local_notifying(width, &registry);
 
-        assert!(channels.is_empty());
+        assert_eq!(change, LocalChange::Unchanged);
         assert!(element.get_local_value(width).is_none());
         assert_eq!(element.get_effective_local(width, &registry), 50.0);
         assert_eq!(callback_count.load(Ordering::Relaxed), 0);
@@ -1529,7 +1583,7 @@ mod tests {
     }
 
     #[test]
-    fn ext_set_local_with_source_notifying_returns_channels_on_effective_change() {
+    fn ext_set_local_with_source_notifying_reports_effective_change() {
         use invalidation::Channel;
 
         const LAYOUT: Channel = Channel::new(0);
@@ -1543,14 +1597,14 @@ mod tests {
         );
 
         let mut element = TestElement::new(1, None);
-        let channels = element.set_local_with_source_notifying(
+        let change = element.set_local_with_source_notifying(
             width,
             10.0,
             LocalValueSource::TemplateDefault,
             &registry,
         );
 
-        assert!(channels.contains(LAYOUT));
+        assert_eq!(change, LocalChange::ValueChanged(LAYOUT.into_set()));
         assert_eq!(element.get_local_value(width), Some(&10.0));
         assert_eq!(
             element.get_local_source(width),
@@ -1559,7 +1613,7 @@ mod tests {
     }
 
     #[test]
-    fn ext_set_local_with_source_notifying_shadowed_write_returns_empty() {
+    fn ext_set_local_with_source_notifying_shadowed_write_is_unchanged() {
         use alloc::sync::Arc;
         use core::sync::atomic::{AtomicUsize, Ordering};
         use invalidation::Channel;
@@ -1586,14 +1640,14 @@ mod tests {
 
         // Writing to a lower slot writes the value but doesn't move the
         // effective value, so no channels and no callback.
-        let channels = element.set_local_with_source_notifying(
+        let change = element.set_local_with_source_notifying(
             width,
             7.0,
             LocalValueSource::TemplateBinding,
             &registry,
         );
 
-        assert!(channels.is_empty());
+        assert_eq!(change, LocalChange::Unchanged);
         assert_eq!(element.get_local_value(width), Some(&100.0));
         assert_eq!(
             element.get_local_source(width),
@@ -1610,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn ext_set_local_with_source_notifying_no_effective_change_returns_empty() {
+    fn ext_promoting_an_equal_value_preserves_the_effective_value() {
         use invalidation::Channel;
 
         const LAYOUT: Channel = Channel::new(0);
@@ -1628,14 +1682,14 @@ mod tests {
 
         // Promote to a higher source with the same value: effective value
         // didn't move, so no channels.
-        let channels = element.set_local_with_source_notifying(
+        let change = element.set_local_with_source_notifying(
             width,
             10.0,
             LocalValueSource::TemplateBinding,
             &registry,
         );
 
-        assert!(channels.is_empty());
+        assert_eq!(change, LocalChange::Unchanged);
         assert_eq!(
             element.get_local_source(width),
             Some(LocalValueSource::TemplateBinding),
@@ -1811,13 +1865,13 @@ mod tests {
         element.set_local_with_source(width, 10.0, LocalValueSource::TemplateDefault);
         element.set_local_with_source(width, 20.0, LocalValueSource::TemplateBinding);
 
-        let channels = element.clear_local_at_source_notifying(
+        let change = element.clear_local_at_source_notifying(
             width,
             LocalValueSource::TemplateBinding,
             &registry,
         );
 
-        assert!(channels.contains(LAYOUT));
+        assert_eq!(change, LocalChange::ValueChanged(LAYOUT.into_set()));
         assert_eq!(element.get_effective_local(width, &registry), 10.0);
         assert_eq!(callback_count.load(Ordering::Relaxed), 1);
         assert_eq!(f64::from_bits(last_old.load(Ordering::Relaxed)), 20.0);
@@ -1849,13 +1903,13 @@ mod tests {
         element.set_local_with_source(width, 20.0, LocalValueSource::TemplateBinding);
         element.set_local(width, 99.0); // Local masks the TemplateBinding.
 
-        let channels = element.clear_local_at_source_notifying(
+        let change = element.clear_local_at_source_notifying(
             width,
             LocalValueSource::TemplateBinding,
             &registry,
         );
 
-        assert!(channels.is_empty());
+        assert_eq!(change, LocalChange::Unchanged);
         assert_eq!(callback_count.load(Ordering::Relaxed), 0);
         // Local is unchanged; the TemplateBinding slot was emptied.
         assert_eq!(element.get_effective_local(width, &registry), 99.0);
@@ -1893,16 +1947,13 @@ mod tests {
         element.set_local_with_source(width, 10.0, LocalValueSource::TemplateDefault);
         element.set_local_with_source(width, 10.0, LocalValueSource::TemplateBinding);
 
-        let channels = element.clear_local_at_source_notifying(
+        let change = element.clear_local_at_source_notifying(
             width,
             LocalValueSource::TemplateBinding,
             &registry,
         );
 
-        assert!(
-            channels.is_empty(),
-            "exact value comparison: effective didn't change"
-        );
+        assert_eq!(change, LocalChange::Unchanged);
         assert_eq!(callback_count.load(Ordering::Relaxed), 0);
         assert_eq!(element.get_effective_local(width, &registry), 10.0);
         // TemplateDefault is now the winner.
@@ -1913,7 +1964,7 @@ mod tests {
     }
 
     #[test]
-    fn ext_clear_local_at_source_notifying_empty_slot_returns_empty() {
+    fn ext_clear_local_at_source_notifying_empty_slot_is_unchanged() {
         use invalidation::Channel;
 
         let mut registry = PropertyRegistry::new();
@@ -1926,13 +1977,13 @@ mod tests {
 
         let mut element = TestElement::new(1, None);
         // No value at TemplateBinding to clear.
-        let channels = element.clear_local_at_source_notifying(
+        let change = element.clear_local_at_source_notifying(
             width,
             LocalValueSource::TemplateBinding,
             &registry,
         );
 
-        assert!(channels.is_empty());
+        assert_eq!(change, LocalChange::Unchanged);
     }
 
     #[test]
@@ -2042,8 +2093,8 @@ mod tests {
         let mut element = TestElement::new(1, None);
 
         // Writes coerce against the current Minimum/Maximum.
-        let channels = element.set_local_notifying(value, 150.0, &registry);
-        assert!(channels.contains(PAINT));
+        let change = element.set_local_notifying(value, 150.0, &registry);
+        assert_eq!(change, LocalChange::ValueChanged(PAINT.into_set()));
         assert_eq!(element.get_local_value(value), Some(&100.0));
         assert_eq!(callback_count.load(Ordering::Relaxed), 1);
 
@@ -2134,7 +2185,7 @@ mod tests {
         );
 
         let mut element = TestElement::new(1, None);
-        let channels = element
+        let change = element
             .try_set_local_with_source_notifying(
                 width,
                 -5.0,
@@ -2143,7 +2194,9 @@ mod tests {
             )
             .unwrap();
         // Coerced to 0.0, equal to the default: effective value didn't move.
-        assert!(channels.is_empty());
+        assert_eq!(change, LocalChange::FallbackChanged(LAYOUT.into_set()));
+        assert!(change.notified_channels().is_empty());
+        assert_eq!(change.cascade_channels(), Some(LAYOUT.into_set()));
         assert_eq!(
             element
                 .property_store()
